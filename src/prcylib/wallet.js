@@ -313,6 +313,7 @@ function Wallet(input, apiServer, network, masterseed) {
   this.pendingBalance = {};
   this.transactionHistory = {};
   this.isScanning = false;
+  this.scanFailures = 0;
   this.progress = null;
   this.currentBlockHeight = 0;
   this.updateBlockcount();
@@ -456,6 +457,25 @@ Wallet.prototype.recomputeBalance = function () {
   this.pending = pending;
 };
 
+// A scan that failed -- no answer, an error from the server or a proxy in front of
+// it (a 504 when the answer takes too long), a broken answer, a failed spent check
+// -- is tried again: after 15 s, then 30, 60, and every 2 minutes until it works.
+// It used to end the scan for good: the error was only logged, isScanning stayed
+// set so the Web Wallet's 45-second refresh did nothing either, and the loader
+// spun forever. A retry asks for the same blocks again (scannedHeight only moves
+// on success), so it redoes the same work and gets the same result.
+function retryScan(wl, cb, failure) {
+  wl.scanFailures = (wl.scanFailures || 0) + 1;
+  var delay = Math.min(15000 * Math.pow(2, wl.scanFailures - 1), 120000);
+  wl.progress = null;
+  currentStatus = "The server did not answer (" + failure + "). Trying again in " + delay / 1000 + " seconds.";
+  wl.currentStatus();
+  setTimeout(function () {
+    wl.isScanning = false;
+    wl.scanWalletTransactions(cb);
+  }, delay);
+}
+
 // Scan wallet for all related transactions for the connected wallet
 Wallet.prototype.scanWalletTransactions = async function (cb) {
   if (this.isScanning) return;
@@ -465,24 +485,31 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
     console.log("Scanning started at: " + startDate);
   }
 
-  // Getting server encryption key
-  if (!this.server_encryption_key) {
-    var options = {
-      url: `${this.apiServer}/api/getencryptionkey`,
-      headers: {
-        "Access-Control-Allow-Origin": "*",
-        "Content-Type": "application/json",
-      },
-    };
-    var response = await requestPromise(options);
-    this.server_encryption_key = JSON.parse(response.body);
-  }
+  try {
+    // Getting server encryption key
+    if (!this.server_encryption_key) {
+      var options = {
+        url: `${this.apiServer}/api/getencryptionkey`,
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Content-Type": "application/json",
+        },
+      };
+      var response = await requestPromise(options);
+      if (response.statusCode != 200) throw new Error("HTTP " + response.statusCode);
+      this.server_encryption_key = JSON.parse(response.body);
+    }
 
-  var encrypted = utils.encryptKeys(
-    Buffer.from(this.server_encryption_key, 'hex').reverse(),
-    this.viewPrivKey,
-    this.spendPubKey,
-  );
+    var encrypted = utils.encryptKeys(
+      Buffer.from(this.server_encryption_key, 'hex').reverse(),
+      this.viewPrivKey,
+      this.spendPubKey,
+    );
+  } catch (e) {
+    this.server_encryption_key = null;
+    retryScan(this, cb, (e && e.message) || String(e));
+    return;
+  }
   var bodyObj = {
     method: "scan",
     encrypted: true,
@@ -503,6 +530,7 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
   };
   var wl = this;
   requestFromServer(options, function (parsed) {
+    wl.scanFailures = 0;
     currentStatus = "Currently scanning the chain for your transactions. If this is the first time you are using this wallet, it may take up to 20 minutes to complete";
     currentStatusVal = 2;
     if (parsed.scanning) {
@@ -524,8 +552,12 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
         parsed.txes,
         parsed.scannedheight,
         cb
-      );
+      ).catch(function (e) {
+        retryScan(wl, cb, (e && e.message) || String(e));
+      });
     }
+  }, function (failure) {
+    retryScan(wl, cb, failure);
   });
 };
 
@@ -881,14 +913,31 @@ function yieldToBrowser() {
   });
 }
 
-function requestFromServer(options, cb) {
+// cb(answer) on success; otherwise onError(reason), when given. A failure is logged
+// with the URL only: the request itself holds the wallet's keys (encrypted for a
+// scan, but markSpents sends the private view key as it is), and it used to be
+// printed whole to the console, where screenshots pick it up.
+function requestFromServer(options, cb, onError) {
   request(options, function (error, response, body) {
-    if (!error && response.statusCode == 200) {
-      var parsed = JSON.parse(body);
-      cb(parsed);
+    var failure = null;
+    var parsed;
+    if (error) {
+      failure = error.message || String(error);
+    } else if (response.statusCode != 200) {
+      failure = "HTTP " + response.statusCode;
     } else {
-      console.log("error:", options);
+      try {
+        parsed = JSON.parse(body);
+      } catch (e) {
+        failure = "an answer that isn't JSON";
+      }
     }
+    if (failure) {
+      console.log("request to " + options.url + " failed: " + failure);
+      if (onError) onError(failure);
+      return;
+    }
+    cb(parsed);
   });
 }
 
