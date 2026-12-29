@@ -1002,7 +1002,7 @@ Wallet.prototype.computeWalletState = async function (
       newUtxoDetails.set(outKey, utxoDetail);
     }
   }
-  for (const tx of Object.values(txes)) {
+  for (const tx of Object.values(txes).concat(this.takeSpendTxs(txes, scannedHeight))) {
     // Check if this is transaction from me
     var isFromMe = true;
     for (const input of tx.vin) {
@@ -1249,9 +1249,31 @@ Wallet.prototype.reportSpentOutputs = async function () {
   }
 };
 
+// The payments the server named for spent outputs (spendtxs in the spent check's answer) that
+// belong in the history and are not in `txes`, which has only transactions with an output of
+// this wallet. A payment without change has none, such as one that empties the wallet: it was
+// missing after the next login, and a balance of 0 had no explanation. Each is taken once, when
+// the scan is past its block: until then its change may just not have been found yet.
+Wallet.prototype.takeSpendTxs = function (txes, scannedHeight) {
+  var ready = [];
+  for (const txid of Object.keys(this.spendTxs || {})) {
+    var tx = this.spendTxs[txid], known = this.transactionHistory[txid];
+    if (!txes[txid] && !(known && known.confirmed)) {
+      if (!(tx.blockindex <= scannedHeight)) continue;
+      ready.push(tx);
+    }
+    delete this.spendTxs[txid];
+  }
+  return ready;
+};
+
 function updateKeyImageSpent(wl, parsed) {
   var unspents = parsed.unspents;
   var spents = parsed.spents;
+  if (!wl.spendTxs) wl.spendTxs = {};
+  for (const tx of Array.isArray(parsed.spendtxs) ? parsed.spendtxs : []) {
+    if (tx && tx.txid && Array.isArray(tx.vin)) wl.spendTxs[tx.txid] = Object.assign({}, tx, { vout: [] });
+  }
   wl.setSpentKeyImages(spents);
   wl.setUnspentKeyImages(unspents);
 }
