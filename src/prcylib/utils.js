@@ -411,6 +411,22 @@ function decodeAmountAndMask(view, utxo, txtype) {
   }
 }
 
+// Whether an output's amount and blinding factor, as decrypted, are what its commitment on the
+// chain says. Whoever sends coins writes the encrypted amount, and can write anything there;
+// the commitment is what the network checks. Without this, coins that don't exist were shown.
+// Compared by the x coordinate: the opposite point commits to a negative amount, which the
+// range proof rules out. An output sent without a commitment passes (nothing to compare).
+function amountMatchesCommitment(utxo, amount) {
+  if (!utxo.commitment) return true;
+  try {
+    if (!Number.isSafeInteger(amount.amount) || amount.amount <= 0) return false;
+    var computed = createCommitment(String(amount.amount), Buffer.from(amount.blind));
+    return Buffer.from(computed).slice(1).toString("hex") === String(utxo.commitment).slice(2).toLowerCase();
+  } catch (e) {
+    return false;
+  }
+}
+
 // Compute Key Images from the provided Private Key
 function computeKeyImage(privateKey) {
   var decodedPrivateKey = privateKey;
@@ -534,6 +550,7 @@ module.exports = {
   computePrivateKey: computePrivateKey,
   computeHashPoint: computeHashPoint,
   decodeAmountAndMask: decodeAmountAndMask,
+  amountMatchesCommitment: amountMatchesCommitment,
   encodeValues: encodeValues,
   decodeValues: decodeValues,
   computePrivateKeyFromTxPub:computePrivateKeyFromTxPub,

@@ -6,24 +6,13 @@ const secp256k1 = require("secp256k1");
 const sha3 = require("js-sha3");
 const config = require("./config");
 const utils = require("./utils");
-const request = require("postman-request");
 const constants = require('../prcylib/constants');
 
-const promisify = (fn) => {
-  return (...args) => {
-    return new Promise((resolve, reject) => {
-      fn(...args, function (err, res) {
-        if (err) {
-          return reject(err);
-        }
-        return resolve(res);
-      });
-    });
-  };
-};
-
-const requestPromise = promisify(request);
+const http = require("./http");
 const prcyindex = require("./index");
+// How long a scan's answer may send nothing. The server sends a space every 20 s while it
+// prepares a big wallet's; an answer that never came stopped the wallet for good.
+var SCAN_IDLE_MS = 180000;
 
 var coinType = "0";
 var viewPath = "m/44'/" + coinType + "'/0'/0/0";
@@ -276,24 +265,20 @@ function isSpecialCoin(type) {
 
 // Update Block count and recompute balance
 Wallet.prototype.updateBlockcount = function () {
-  var options = {
-    url: `${this.apiServer}/api/blockcount`,
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Content-Type": "application/json",
-    },
-  };
   var wl = this;
-  request(options, function (error, response, body) {
-    if (!error && response.statusCode == 200) {
-      var parsed = JSON.parse(body);
+  // every minute, also after an error (one used to end it, and rewards then stayed immature)
+  var again = function () {
+    setTimeout(function () {
+      wl.updateBlockcount();
+    }, 60000);
+  };
+  http.requestJson({ url: `${this.apiServer}/api/blockcount` }, function (parsed) {
+    if (Number.isInteger(parsed) && parsed > 0) {
       wl.currentBlockHeight = parsed;
       wl.recomputeBalance();
-      setTimeout(function () {
-        wl.updateBlockcount();
-      }, 60000);
     }
-  });
+    again();
+  }, again);
 };
 
 function Wallet(input, apiServer, network, masterseed) {
@@ -369,6 +354,9 @@ function Wallet(input, apiServer, network, masterseed) {
   this.transactionHistory = {};
   this.isScanning = false;
   this.scanFailures = 0;
+  // the first block this wallet was ever scanned from, when that is above 1
+  this.scannedFrom = 0;
+  this.wantWholeChain = false;
   this.progress = null;
   this.scanState = null;
   this.scanRequestAt = 0;
@@ -521,6 +509,26 @@ Wallet.prototype.sendTo = function (destination, amount, cb) {
   }, fail);
 };
 
+// The block this wallet's scans started at, when it was restored from a later block or date
+// than the first: what it received before is not in its balance. 0: nothing is left out.
+Wallet.prototype.scannedFromBlock = function () {
+  return this.scannedFrom > 1 ? this.scannedFrom : 0;
+};
+
+// Scan from the first block after all: cb as for scanWalletTransactions. Needs a server with
+// prcy-scanner-wallet-support.patch, which is also what says that there is something to scan.
+Wallet.prototype.scanWholeChain = function (cb) {
+  if (this.isScanning) {
+    // after the scan under way: that one asked for the later blocks only
+    var wl = this;
+    setTimeout(function () { wl.scanWholeChain(cb); }, 500);
+    return;
+  }
+  this.wantWholeChain = true;
+  this.scannedHeight = 0;
+  return this.scanWalletTransactions(cb);
+};
+
 // Update the pending balance state
 Wallet.prototype.updatePendingState = function (pendingState) {
   for (const element of pendingState.outgoings) {
@@ -570,6 +578,8 @@ Wallet.prototype.recomputeBalance = function () {
 // on success), so it redoes the same work and gets the same result.
 function retryScan(wl, cb, failure) {
   wl.scanFailures = (wl.scanFailures || 0) + 1;
+  // (the last percentage used to stay on the page)
+  wl.scanState = null;
   var delay = Math.min(15000 * Math.pow(2, wl.scanFailures - 1), 120000);
   wl.progress = null;
   currentStatus = "The server did not answer (" + failure + "). Trying again in " + delay / 1000 + " seconds.";
@@ -592,16 +602,10 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
   try {
     // Getting server encryption key
     if (!this.server_encryption_key) {
-      var options = {
-        url: `${this.apiServer}/api/getencryptionkey`,
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Content-Type": "application/json",
-        },
-      };
-      var response = await requestPromise(options);
-      if (response.statusCode != 200) throw new Error("HTTP " + response.statusCode);
-      this.server_encryption_key = JSON.parse(response.body);
+      var self = this;
+      this.server_encryption_key = await new Promise(function (resolve, reject) {
+        http.requestJson({ url: `${self.apiServer}/api/getencryptionkey` }, resolve, function (failure) { reject(new Error(failure)); });
+      });
     }
 
     var keys = this.encryptedKeys();
@@ -614,6 +618,7 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
     sinceblock: this.scannedHeight,
     filterspents: filterspents,
   });
+  if (this.wantWholeChain) bodyObj.fromstart = true;
   var options = {
     url: `${this.apiServer}/wallet`,
     method: "POST",
@@ -627,11 +632,23 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
   wl.scanRequestAt = Date.now();
   requestFromServer(options, function (parsed) {
     wl.scanRequestAt = 0;
-    wl.scanFailures = 0;
+    if (!parsed || typeof parsed !== "object" || (!parsed.scanning && (!Array.isArray(parsed.utxos) || !parsed.txes))) {
+      // a refusal comes as a text. It was taken for an answer and ended in a loop: most
+      // likely the server has a new key, so ask for it again.
+      wl.server_encryption_key = null;
+      return retryScan(wl, cb, typeof parsed === "string" ? parsed : "an answer without the wallet");
+    }
+    wl.scannedFrom = parsed.startheight > 1 ? parsed.startheight : 0;
+    if (wl.wantWholeChain) {
+      // until the server has moved the start back: not while a scan of the wallet runs
+      if (wl.scannedFrom) parsed = { scanning: true, queued: true };
+      else wl.wantWholeChain = false;
+    }
     currentStatus = "Currently scanning the chain for your transactions. If this is the first time you are using this wallet, it may take up to 20 minutes to complete";
     currentStatusVal = 2;
     wl.scanState = parsed.scanning ? scanStateOf(parsed) : null;
     if (parsed.scanning) {
+      wl.scanFailures = 0;
       setTimeout(() => {
         wl.currentStatus();
         wl.isScanning = false;
@@ -644,6 +661,12 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
         console.log("Scanning finished at: " + endDate);
         console.log("Scan completed in " + seconds + " seconds");
         scanTime = seconds;
+      }
+      wl.reportSpent = parsed.reportspent === true;
+      try {
+        wl.readOwnInputs(parsed.owninputs);
+      } catch (e) {
+        return retryScan(wl, cb, (e && e.message) || String(e));
       }
       wl.computeWalletState(
         parsed.utxos,
@@ -659,7 +682,30 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
   }, function (failure) {
     wl.scanRequestAt = 0;
     retryScan(wl, cb, failure);
-  });
+  }, SCAN_IDLE_MS);
+};
+
+// The spent outputs of a big wallet that the server left out but that paid for a transaction
+// it sent (owninputs: key image -> { utxo, type, out }): their amounts, for the history. Only
+// those whose key image this wallet's keys give. Without them "Sent 100" was shown as
+// "Received 899.9995", the change.
+Wallet.prototype.readOwnInputs = function (owninputs) {
+  if (!this.spentInputs) this.spentInputs = {};
+  for (const ki of Object.keys(owninputs || {})) {
+    if (this.utxoDetails[ki] || this.spentInputs[ki] !== undefined) continue;
+    var own = owninputs[ki];
+    if (!own || !own.out) continue;
+    var details = utils.computeUTXODetails(this.viewPrivKey, this.extendedSpendKey.privateKey, [
+      { txid: String(own.utxo).split("-")[0], utxo: own.out, txtype: own.type, blockheight: 0 },
+    ]).utxoDetails;
+    if (details[ki]) this.spentInputs[ki] = details[ki].amount.amount;
+  }
+};
+
+// The amount an input of a transaction took from this wallet; undefined: not this wallet's.
+Wallet.prototype.ownInputAmount = function (keyimage) {
+  if (this.utxoDetails[keyimage]) return this.utxoDetails[keyimage].amount.amount;
+  return this.spentInputs ? this.spentInputs[keyimage] : undefined;
 };
 
 Wallet.prototype.computeWalletState = async function (
@@ -691,17 +737,29 @@ Wallet.prototype.computeWalletState = async function (
   // page keeps responding, and the total time and the result stay the same (the work
   // is per output; the slices are merged in order).
   var walletDetails = { utxoDetails: {}, keyImageList: [] };
+  // the outputs worked out so far, "txid-n" -> key image: a scan that is tried again after a
+  // failure doesn't work them out again
+  if (!this.keyImageOf) this.keyImageOf = new Map();
   var sliceStart = Date.now();
   this.progress = { step: "outputs", done: 0, total: allUTXOData.length };
   try {
     for (var from = 0; from < allUTXOData.length; from += 10) {
-      var part = utils.computeUTXODetails(
-        this.viewPrivKey,
-        this.extendedSpendKey.privateKey,
-        allUTXOData.slice(from, from + 10)
-      );
-      Object.assign(walletDetails.utxoDetails, part.utxoDetails);
-      walletDetails.keyImageList = walletDetails.keyImageList.concat(part.keyImageList);
+      for (const data of allUTXOData.slice(from, from + 10)) {
+        var outId = data.txid + "-" + (data.utxo && data.utxo.n);
+        var known = this.keyImageOf.get(outId);
+        if (known && this.utxoDetails[known]) {
+          walletDetails.utxoDetails[known] = Object.assign(this.utxoDetails[known], { blockheight: data.blockheight });
+          walletDetails.keyImageList.push(known);
+          continue;
+        }
+        var part = utils.computeUTXODetails(this.viewPrivKey, this.extendedSpendKey.privateKey, [data]);
+        for (const ki of part.keyImageList) {
+          this.utxoDetails[ki] = part.utxoDetails[ki];
+          this.keyImageOf.set(outId, ki);
+          walletDetails.utxoDetails[ki] = part.utxoDetails[ki];
+          walletDetails.keyImageList.push(ki);
+        }
+      }
       this.progress.done = Math.min(from + 10, allUTXOData.length);
       if (Date.now() - sliceStart >= 50 && from + 10 < allUTXOData.length) {
         await yieldToBrowser();
@@ -712,10 +770,6 @@ Wallet.prototype.computeWalletState = async function (
     this.progress = null;
     throw e;
   }
-  for (const ki of Object.keys(walletDetails.utxoDetails)) {
-    this.utxoDetails[ki] = walletDetails.utxoDetails[ki];
-  }
-
   this.setUnspentKeyImages(walletDetails.keyImageList);
 
   // The new key images and every unspent one (which already include the new
@@ -762,7 +816,7 @@ Wallet.prototype.computeWalletState = async function (
     while (!failed && nextSlice < slices.length) {
       var mine = slices[nextSlice++];
       try {
-        await checkKeyImagesSpent(wl, mine.list);
+        await checkSlice(wl, mine.list);
       } catch (e) {
         failed = true;
         throw e;
@@ -776,6 +830,7 @@ Wallet.prototype.computeWalletState = async function (
   }
   try {
     await Promise.all(checkers);
+    await this.dropFalseAmounts(walletDetails.keyImageList);
   } finally {
     this.progress = null;
   }
@@ -812,10 +867,7 @@ Wallet.prototype.computeWalletState = async function (
     // Check if this is transaction from me
     var isFromMe = true;
     for (const input of tx.vin) {
-      if (
-        !this.utxoDetails[input.keyimage] &&
-        !this.utxoDetails[input.keyimage]
-      ) {
+      if (this.ownInputAmount(input.keyimage) === undefined) {
         isFromMe = false;
         break;
       }
@@ -825,9 +877,7 @@ Wallet.prototype.computeWalletState = async function (
     var debit = 0;
 
     for (const input of tx.vin) {
-      if (this.utxoDetails[input.keyimage]) {
-        debit += this.utxoDetails[input.keyimage].amount.amount;
-      }
+      debit += this.ownInputAmount(input.keyimage) || 0;
     }
 
     var utxoAmountMap = {};
@@ -863,7 +913,9 @@ Wallet.prototype.computeWalletState = async function (
       TxAmount = credit - debit;
     } else if (tx.type == "standard") {
       if (isFromMe) {
-        if (debit == credit + parseInt(tx.txfee * constants.COIN)) {
+        // (rounded: parseInt(0.0005823 * 100000000) is one less than the fee)
+        var fee = Math.round(tx.txfee * constants.COIN);
+        if (debit == credit + fee) {
           TxAmount = firstOut;
           if (TxAmount == constants.COLLATERAL || debit == constants.COLLATERAL || credit == constants.COLLATERAL) {
             // send to self for masternode
@@ -874,7 +926,7 @@ Wallet.prototype.computeWalletState = async function (
           }
         } else {
           txKind = "Sent";
-          TxAmount = debit - credit - parseInt(tx.txfee * constants.COIN);
+          TxAmount = debit - credit - fee;
         }
       } else {
         txKind = "Received";
@@ -935,6 +987,7 @@ Wallet.prototype.computeWalletState = async function (
   }
 
   this.isScanning = false;
+  this.scanFailures = 0;
   this.scannedHeight = scannedHeight;
   this.currentBlockHeight =
     this.currentBlockHeight <= this.scannedHeight
@@ -954,6 +1007,26 @@ Wallet.prototype.computeWalletState = async function (
   currentStatus = "Complete";
   currentStatusVal = 6;
   this.currentStatus();
+};
+
+// Of these outputs, the unspent ones whose amount isn't what the chain says count as nothing.
+// (Only the unspent: such an output can't be spent. That keeps a big wallet's load short.)
+Wallet.prototype.dropFalseAmounts = async function (keyimages) {
+  if (!this.checkedAmounts) this.checkedAmounts = new Set();
+  var sliceStart = Date.now();
+  for (const ki of keyimages) {
+    var detail = this.utxoDetails[ki];
+    if (!this.unspentKeyImages[ki] || !detail || this.checkedAmounts.has(ki) || detail.txtype != "standard") continue;
+    if (!utils.amountMatchesCommitment(detail.utxo, detail.amount)) {
+      console.log("output " + detail.txid + "-" + detail.utxo.n + ": its amount doesn't match its commitment; not counted");
+      detail.amount.amount = 0;
+    }
+    this.checkedAmounts.add(ki);
+    if (Date.now() - sliceStart >= 50) {
+      await yieldToBrowser();
+      sliceStart = Date.now();
+    }
+  }
 };
 
 Wallet.prototype.setUnspentKeyImages = function (unspents) {
@@ -994,14 +1067,16 @@ Wallet.prototype.encryptedKeys = function () {
 
 // Tell the server which of the wallet's outputs are spent, with the key image that
 // spent each (method markspentkeys), so that the next login of a big wallet doesn't
-// download every output it ever received again. Only the browser can tell: it takes
+// download every output it ever received again. Only when the server asks for it
+// (reportspent), for a wallet with more than 1,000 outputs by default: which output a spend
+// used is what the chain hides, so it isn't told where it brings nothing. Only the browser can tell: it takes
 // the spend key. Each output is reported once per session, after a scan completes,
 // 2,000 to a request. Not reported: pending sends (not on the chain yet). A server
 // that doesn't know the method (an older one answers "Invalid method") gets no more
 // reports this session; a failed request is tried again after the next scan.
 var SPENT_REPORT_SIZE = 2000;
 Wallet.prototype.reportSpentOutputs = async function () {
-  if (this.spentReportsOff || this.reportingSpent || !this.server_encryption_key) return;
+  if (!this.reportSpent || this.spentReportsOff || this.reportingSpent || !this.server_encryption_key) return;
   if (!this.spentReported) this.spentReported = new Set();
   var pairs = [];
   for (const ki of this.spentOnChain || []) {
@@ -1017,26 +1092,15 @@ Wallet.prototype.reportSpentOutputs = async function () {
         spents: part.map((p) => p[0]).join(":"),
         keyimages: part.map((p) => p[1]).join(":"),
       });
-      var response = await requestPromise({
-        url: `${this.apiServer}/wallet`,
-        method: "POST",
-        body: JSON.stringify(body),
-        headers: {
-          "Access-Control-Allow-Origin": "*",
-          "Content-Type": "application/json",
-        },
+      var url = `${this.apiServer}/wallet`;
+      var answer = await new Promise(function (resolve, reject) {
+        http.requestJson({ url: url, method: "POST", body: JSON.stringify(body) }, resolve, function (failure) { reject(new Error(failure)); });
       });
-      var answer = null;
-      try {
-        answer = JSON.parse(response.body);
-      } catch (e) {
-        // not JSON: try again after the next scan
-      }
       if (answer === "Invalid method") {
         this.spentReportsOff = true;
         return;
       }
-      if (response.statusCode != 200 || !answer || !answer.success) return;
+      if (!answer || !answer.success) return;
       for (const p of part) this.spentReported.add(p[1]);
     }
   } catch (e) {
@@ -1053,17 +1117,32 @@ function updateKeyImageSpent(wl, parsed) {
   wl.setUnspentKeyImages(unspents);
 }
 
-async function checkKeyImagesSpent(wl, keyImageList) {
-  var options = {
-    url: `${wl.apiServer}/api/keyimages/${keyImageList}`,
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Content-Type": "application/json",
-    },
-  };
-  var response = await requestPromise(options);
-  var parsed = JSON.parse(response.body);
-  updateKeyImageSpent(wl, parsed);
+function checkKeyImagesSpent(wl, keyImageList) {
+  return new Promise(function (resolve, reject) {
+    http.requestJson({ url: `${wl.apiServer}/api/keyimages/${keyImageList}` }, function (parsed) {
+      if (!parsed || !Array.isArray(parsed.spents) || !Array.isArray(parsed.unspents)) {
+        return reject(new Error("the spent check's answer is not valid"));
+      }
+      updateKeyImageSpent(wl, parsed);
+      resolve();
+    }, function (failure) {
+      reject(new Error(failure));
+    });
+  });
+}
+
+// One request of the spent check, tried again after 2, 5, 10 and 20 s. A big wallet makes
+// thousands of them, and one that failed used to restart its whole load, for as long as
+// one in each round failed.
+async function checkSlice(wl, keyImageList) {
+  for (const wait of [2000, 5000, 10000, 20000, null]) {
+    try {
+      return await checkKeyImagesSpent(wl, keyImageList);
+    } catch (e) {
+      if (wait === null) throw e;
+    }
+    await new Promise(function (done) { setTimeout(done, wait); });
+  }
 }
 
 // Let the browser handle input, rendering and other callbacks before going on. Not a
@@ -1092,55 +1171,12 @@ function yieldToBrowser() {
 // with the URL only: the request itself holds the wallet's keys (encrypted for a
 // scan, but markSpents sends the private view key as it is), and it used to be
 // printed whole to the console, where screenshots pick it up.
-function requestFromServer(options, cb, onError) {
-  request(options, function (error, response, body) {
-    var failure = null;
-    var parsed;
-    if (error) {
-      failure = error.message || String(error);
-    } else if (response.statusCode != 200) {
-      failure = "HTTP " + response.statusCode;
-    } else {
-      try {
-        parsed = JSON.parse(body);
-      } catch (e) {
-        failure = "an answer that isn't JSON";
-      }
-    }
-    if (failure) {
-      console.log("request to " + options.url + " failed: " + failure);
-      if (onError) onError(failure);
-      return;
-    }
-    cb(parsed);
-  });
+function requestFromServer(options, cb, onError, idleMs) {
+  http.requestJson(options, cb, function (failure) {
+    console.log("request to " + options.url + " failed: " + failure);
+    if (onError) onError(failure);
+  }, idleMs);
 }
-
-// Mark spent UTXOs on the API Server
-Wallet.prototype.markSpents = function (viewkey, spendpub, spents) {
-  var bodyObj = {
-    method: "markspents",
-    viewkey: viewkey,
-    spendpub: spendpub,
-    spents: spents,
-  };
-  var options = {
-    url: `${this.apiServer}/wallet`,
-    method: "POST",
-    body: JSON.stringify(bodyObj),
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Content-Type": "application/json",
-    },
-  };
-  requestFromServer(options, function (parsed) {
-    if (parsed.success) {
-      console.log(parsed);
-    } else {
-      console.log('error:', parsed);
-    }
-  });
-};
 
 // Generate an Integrated Address with the provided paymentID
 Wallet.prototype.generateIntegratedPrivacyAddress = function (paymentID) {
