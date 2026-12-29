@@ -542,11 +542,26 @@ Wallet.prototype.computeWalletState = async function (
       blockheight: txes[splits[0]].blockindex,
     };
   });
-  var walletDetails = utils.computeUTXODetails(
-    this.viewPrivKey,
-    this.extendedSpendKey.privateKey,
-    allUTXOData
-  );
+  // Each output's key derivation, key image and amount cost about 5 ms in a browser
+  // (pure-JavaScript secp256k1): 50 s for 10,000 outputs, during which the page froze.
+  // Work through them 10 at a time and give the browser a turn every 50 ms or so: the
+  // page keeps responding, and the total time and the result stay the same (the work
+  // is per output; the slices are merged in order).
+  var walletDetails = { utxoDetails: {}, keyImageList: [] };
+  var sliceStart = Date.now();
+  for (var from = 0; from < allUTXOData.length; from += 10) {
+    var part = utils.computeUTXODetails(
+      this.viewPrivKey,
+      this.extendedSpendKey.privateKey,
+      allUTXOData.slice(from, from + 10)
+    );
+    Object.assign(walletDetails.utxoDetails, part.utxoDetails);
+    walletDetails.keyImageList = walletDetails.keyImageList.concat(part.keyImageList);
+    if (Date.now() - sliceStart >= 50 && from + 10 < allUTXOData.length) {
+      await yieldToBrowser();
+      sliceStart = Date.now();
+    }
+  }
   for (const ki of Object.keys(walletDetails.utxoDetails)) {
     this.utxoDetails[ki] = walletDetails.utxoDetails[ki];
   }
@@ -818,6 +833,28 @@ async function checkKeyImagesSpent(wl, keyImageList) {
   var response = await requestPromise(options);
   var parsed = JSON.parse(response.body);
   updateKeyImageSpent(wl, parsed);
+}
+
+// Let the browser handle input, rendering and other callbacks before going on. Not a
+// timer: chained timers wait at least 4 ms each, and browsers slow timers in a
+// background tab to one a second or less, which would stretch a big wallet's load
+// by many minutes when its tab isn't in front. A MessageChannel message isn't
+// slowed (React's scheduler yields the same way).
+function yieldToBrowser() {
+  return new Promise(function (resolve) {
+    if (typeof MessageChannel !== "undefined") {
+      var channel = new MessageChannel();
+      channel.port1.onmessage = function () {
+        channel.port1.close();
+        resolve();
+      };
+      channel.port2.postMessage(null);
+    } else if (typeof setImmediate === "function") {
+      setImmediate(resolve);
+    } else {
+      setTimeout(resolve, 0);
+    }
+  });
 }
 
 function requestFromServer(options, cb) {
