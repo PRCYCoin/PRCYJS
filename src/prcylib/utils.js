@@ -20,7 +20,7 @@ function numToVarInt(num) {
   if (num < 253) return [num];
   else if (num < 65536) return [253].concat([...numToBytes(num, 2)]);
   else if (num < 4294967296) return [254].concat([...numToBytes(num, 4)]);
-  else return [253].concat([...numToBytes(num, 8)]);
+  else return [255].concat([...numToBytes(num, 8)]);
 }
 
 // TODO(shtylman) crypto sha uses this also
@@ -277,7 +277,7 @@ function computeTxFee(numIn, numOut, ringSize) {
   var txoutSize = 8 + 35 + 33 + 32 + 32 + 32 + 33;
   var bpSize = numOut == 1 ? 675 : 738;
   var txSize =  4 + numIn * txinSize + numOut * txoutSize + 4 + 1 + 8 + 4 + bpSize + 8 + 32 + (numIn + 1) * (ringSize + 1) * 32 + 33;
-  return constants.COIN + Math.floor(10000000.0 * (txSize/1000.0));
+  return Constants.COIN + Math.floor(10000000.0 * (txSize/1000.0));
 }
 
 function validateArrayType(input, errorMessage, allowEmpty) {
@@ -491,7 +491,6 @@ function computeUTXODetails(view, spend, utxos) {
     var ki = computeKeyImage(pk);
     ki = ki.reverse();
     ki = Buffer.from(ki).toString("hex");
-    keyImageList = keyImageList + "-" + ki;
     var amount = decodeAmountAndMask(view, utxo.utxo, utxo.txtype);
     var obj = {
       utxo: utxo.utxo,
