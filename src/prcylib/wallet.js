@@ -553,47 +553,60 @@ Wallet.prototype.computeWalletState = async function (
 
   this.setUnspentKeyImages(walletDetails.keyImageList);
 
-  var keyimagesList = walletDetails.keyImageList;
+  // The new key images and every unspent one (which already include the new
+  // ones: setUnspentKeyImages just added them), each once.
   var unspents = Object.keys(this.unspentKeyImages);
-  keyimagesList = keyimagesList.concat([...unspents]);
+  var keyimagesList = [...new Set(walletDetails.keyImageList.concat(unspents))];
+  // Spent by one of these transactions? One set of all their inputs' key images,
+  // instead of a pass over every input of every transaction for each key image:
+  // that took 58 s at 10,000 outputs, and grew with the square of the count.
+  var inputKeyImages = new Set();
+  for (const tx of Object.values(txes)) {
+    for (const input of tx.vin) {
+      inputKeyImages.add(input.keyimage);
+    }
+  }
   var keyimages = [];
   var spentsKeyImages = [];
   for (const ki of keyimagesList) {
-    var found = false;
-    // Check if ki in one of the transaction
-    for (const tx of Object.values(txes)) {
-      for (const input of tx.vin) {
-        if (input.keyimage == ki) {
-          found = true;
-          break;
-        }
-      }
-      if (found) break;
-    }
-    if (!found) {
-      keyimages.push(ki);
-    } else {
+    if (inputKeyImages.has(ki)) {
       spentsKeyImages.push(ki);
+    } else {
+      keyimages.push(ki);
     }
   }
   this.setSpentKeyImages(spentsKeyImages);
 
+  // Ask the server about the rest: 30 to a request (the list goes in the URL),
+  // up to 4 requests at a time. Each answer only marks its own key images, so
+  // the order they come back in doesn't matter. After a failure no new request
+  // starts, and the failure is thrown as before.
   const numKeyImagesPerReq = 30;
-  var times = Math.floor(keyimages.length / numKeyImagesPerReq) + 1;
-  for (var i = 0; i < times; i++) {
-    var start = i * numKeyImagesPerReq;
-    var end =
-      (i + 1) * numKeyImagesPerReq > keyimages.length
-        ? keyimages.length
-        : (i + 1) * numKeyImagesPerReq;
-    if (start == end) continue;
-    var slice = keyimages.slice(start, end).reduce(function (total, current) {
-      return total + "-" + current;
-    }, "");
-    slice = slice.substring(1);
-    if (slice.length == 0) continue;
-    await checkKeyImagesSpent(this, slice);
+  const parallelKeyImageReqs = 4;
+  var slices = [];
+  for (var start = 0; start < keyimages.length; start += numKeyImagesPerReq) {
+    var slice = keyimages.slice(start, start + numKeyImagesPerReq).join("-");
+    if (slice.length > 0) slices.push(slice);
   }
+  var wl = this;
+  var nextSlice = 0;
+  var failed = false;
+  var checkSlices = async function () {
+    while (!failed && nextSlice < slices.length) {
+      var mine = slices[nextSlice++];
+      try {
+        await checkKeyImagesSpent(wl, mine);
+      } catch (e) {
+        failed = true;
+        throw e;
+      }
+    }
+  };
+  var checkers = [];
+  for (var c = 0; c < Math.min(parallelKeyImageReqs, slices.length); c++) {
+    checkers.push(checkSlices());
+  }
+  await Promise.all(checkers);
 
   if (enableDebug == true) {
     endDate = new Date();
@@ -611,6 +624,17 @@ Wallet.prototype.computeWalletState = async function (
     currentStatus = "Generating transaction history.";
     currentStatusVal = 4;
     this.currentStatus();
+  }
+  // Lookups for the loop below, which searched the whole output list and then all
+  // output details for every output of every transaction (32 s at 10,000 outputs).
+  // The first detail for an output wins, as the search's `break` did.
+  var walletUtxos = new Set(utxos);
+  var newUtxoDetails = new Map();
+  for (const utxoDetail of Object.values(walletDetails.utxoDetails)) {
+    var outKey = `${utxoDetail.txid}-${utxoDetail.utxo.n}`;
+    if (!newUtxoDetails.has(outKey)) {
+      newUtxoDetails.set(outKey, utxoDetail);
+    }
   }
   for (const tx of Object.values(txes)) {
     // Check if this is transaction from me
@@ -638,15 +662,13 @@ Wallet.prototype.computeWalletState = async function (
     var firstOut = 0;
     for (const out of tx.vout) {
       var utxostr = `${tx.txid}-${out.n}`;
-      if (utxos.includes(utxostr)) {
-        for (const utxoDetail of Object.values(walletDetails.utxoDetails)) {
-          if (utxoDetail.txid == tx.txid && utxoDetail.utxo.n == out.n) {
-            utxoAmountMap[out.n] = utxoDetail.amount.amount;
-            credit += utxoDetail.amount.amount;
-            if (firstOut == 0) {
-              firstOut = utxoDetail.amount.amount;
-            }
-            break;
+      if (walletUtxos.has(utxostr)) {
+        var outDetail = newUtxoDetails.get(utxostr);
+        if (outDetail) {
+          utxoAmountMap[out.n] = outDetail.amount.amount;
+          credit += outDetail.amount.amount;
+          if (firstOut == 0) {
+            firstOut = outDetail.amount.amount;
           }
         }
       }
