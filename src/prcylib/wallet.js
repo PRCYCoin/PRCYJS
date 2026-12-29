@@ -79,6 +79,15 @@ Wallet.prototype.currentStatusValue = function () {
   return currentStatusVal;
 }
 
+// How far the wallet is through the step it's on, for a progress count:
+// { step, done, total }, or null between steps. step is "outputs" (working out each
+// output's keys and amount) or "spent" (asking the server which outputs are spent).
+// Unlike currentStatus(), it doesn't log, so it can be read often.
+Wallet.prototype.currentProgress = function () {
+  var p = this.progress;
+  return p ? { step: p.step, done: p.done, total: p.total } : null;
+}
+
 // Get the current 24 word Mnemonic Recovery Phrase
 Wallet.prototype.getMnemonics = function () {
   return mnemonics;
@@ -304,6 +313,7 @@ function Wallet(input, apiServer, network, masterseed) {
   this.pendingBalance = {};
   this.transactionHistory = {};
   this.isScanning = false;
+  this.progress = null;
   this.currentBlockHeight = 0;
   this.updateBlockcount();
   this.getViewPath();
@@ -549,18 +559,25 @@ Wallet.prototype.computeWalletState = async function (
   // is per output; the slices are merged in order).
   var walletDetails = { utxoDetails: {}, keyImageList: [] };
   var sliceStart = Date.now();
-  for (var from = 0; from < allUTXOData.length; from += 10) {
-    var part = utils.computeUTXODetails(
-      this.viewPrivKey,
-      this.extendedSpendKey.privateKey,
-      allUTXOData.slice(from, from + 10)
-    );
-    Object.assign(walletDetails.utxoDetails, part.utxoDetails);
-    walletDetails.keyImageList = walletDetails.keyImageList.concat(part.keyImageList);
-    if (Date.now() - sliceStart >= 50 && from + 10 < allUTXOData.length) {
-      await yieldToBrowser();
-      sliceStart = Date.now();
+  this.progress = { step: "outputs", done: 0, total: allUTXOData.length };
+  try {
+    for (var from = 0; from < allUTXOData.length; from += 10) {
+      var part = utils.computeUTXODetails(
+        this.viewPrivKey,
+        this.extendedSpendKey.privateKey,
+        allUTXOData.slice(from, from + 10)
+      );
+      Object.assign(walletDetails.utxoDetails, part.utxoDetails);
+      walletDetails.keyImageList = walletDetails.keyImageList.concat(part.keyImageList);
+      this.progress.done = Math.min(from + 10, allUTXOData.length);
+      if (Date.now() - sliceStart >= 50 && from + 10 < allUTXOData.length) {
+        await yieldToBrowser();
+        sliceStart = Date.now();
+      }
     }
+  } catch (e) {
+    this.progress = null;
+    throw e;
   }
   for (const ki of Object.keys(walletDetails.utxoDetails)) {
     this.utxoDetails[ki] = walletDetails.utxoDetails[ki];
@@ -600,28 +617,35 @@ Wallet.prototype.computeWalletState = async function (
   const parallelKeyImageReqs = 4;
   var slices = [];
   for (var start = 0; start < keyimages.length; start += numKeyImagesPerReq) {
-    var slice = keyimages.slice(start, start + numKeyImagesPerReq).join("-");
-    if (slice.length > 0) slices.push(slice);
+    var batch = keyimages.slice(start, start + numKeyImagesPerReq);
+    var slice = batch.join("-");
+    if (slice.length > 0) slices.push({ list: slice, count: batch.length });
   }
   var wl = this;
   var nextSlice = 0;
   var failed = false;
+  this.progress = { step: "spent", done: 0, total: keyimages.length };
   var checkSlices = async function () {
     while (!failed && nextSlice < slices.length) {
       var mine = slices[nextSlice++];
       try {
-        await checkKeyImagesSpent(wl, mine);
+        await checkKeyImagesSpent(wl, mine.list);
       } catch (e) {
         failed = true;
         throw e;
       }
+      if (wl.progress) wl.progress.done += mine.count;
     }
   };
   var checkers = [];
   for (var c = 0; c < Math.min(parallelKeyImageReqs, slices.length); c++) {
     checkers.push(checkSlices());
   }
-  await Promise.all(checkers);
+  try {
+    await Promise.all(checkers);
+  } finally {
+    this.progress = null;
+  }
 
   if (enableDebug == true) {
     endDate = new Date();
