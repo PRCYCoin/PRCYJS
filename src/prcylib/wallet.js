@@ -508,12 +508,23 @@ Wallet.prototype.sendTo = function (destination, amount, cb) {
     }
   };
   if (this.sendingAll) return fail(ALREADY_SENDING);
+  if (this.sendingOne) return fail(PAYMENT_UNDER_WAY);
+  // One payment at a time: its coins count as spent only once it is sent, so a second one
+  // could take the same coins. The node accepts both, and only one of them is ever mined.
+  this.sendingOne = true;
   this.createRawTransaction(destination, amount, function (tx, changeAmount, outgoingKeyImages, fee) {
-    broadcastPayment(wl, destination, utils.parseAmount(amount), tx, changeAmount, outgoingKeyImages, fee, cb);
-  }, fail);
+    broadcastPayment(wl, destination, utils.parseAmount(amount), tx, changeAmount, outgoingKeyImages, fee, function (ret) {
+      wl.sendingOne = false;
+      cb(ret);
+    });
+  }, function (reason) {
+    wl.sendingOne = false;
+    fail(reason);
+  });
 };
 
 const ALREADY_SENDING = "your whole balance is being sent right now. Wait until that is done";
+const PAYMENT_UNDER_WAY = "another payment is being made right now. Wait until that is done";
 
 // Send a finished payment of `units` to the network, and note it in the wallet: cb as sendTo's.
 function broadcastPayment(wl, destination, units, tx, changeAmount, outgoingKeyImages, fee, cb) {
@@ -583,6 +594,7 @@ Wallet.prototype.sendAll = function (destination, cb, onProgress) {
     cb(sofar({ success: false, reason: reason, txids: txids, payments: groups.length }));
   };
   if (this.sendingAll) return refuse(ALREADY_SENDING);
+  if (this.sendingOne) return refuse(PAYMENT_UNDER_WAY);
   if (!isAddress(destination)) return refuse(BAD_ADDRESS);
   groups = prcyindex.SelectAll(this.spendableOutputs()).groups;
   if (!groups.length) return refuse("there are no spendable coins to send");
@@ -624,7 +636,11 @@ Wallet.prototype.sendAll = function (destination, cb, onProgress) {
     if (!prcyindex.SelectAll(coins).groups.length) return next(i + 1);
     if (run.stop) return end({ success: false, stopped: true, reason: "stopped" });
     run.progress = sofar({ done: i, total: groups.length });
-    if (onProgress) onProgress(run.progress);
+    try {
+      if (onProgress) onProgress(run.progress);
+    } catch (e) {
+      console.error(e); // the caller's own: the payments go on
+    }
     // Making a transaction keeps the browser busy for some seconds: let it draw first.
     setTimeout(function () {
       try {
@@ -886,16 +902,17 @@ Wallet.prototype.computeWalletState = async function (
       for (const data of allUTXOData.slice(from, from + 10)) {
         var outId = data.txid + "-" + (data.utxo && data.utxo.n);
         var known = this.keyImageOf.get(outId);
-        if (known && this.utxoDetails[known]) {
+        if (known && this.utxoDetails[known] && outputId(this.utxoDetails[known]) === outId) {
           walletDetails.utxoDetails[known] = Object.assign(this.utxoDetails[known], { blockheight: data.blockheight });
           walletDetails.keyImageList.push(known);
           continue;
         }
         var part = utils.computeUTXODetails(this.viewPrivKey, this.extendedSpendKey.privateKey, [data]);
         for (const ki of part.keyImageList) {
-          this.utxoDetails[ki] = part.utxoDetails[ki];
+          var detail = betterOutput(this.utxoDetails[ki], part.utxoDetails[ki]);
+          this.utxoDetails[ki] = detail;
           this.keyImageOf.set(outId, ki);
-          walletDetails.utxoDetails[ki] = part.utxoDetails[ki];
+          walletDetails.utxoDetails[ki] = detail;
           walletDetails.keyImageList.push(ki);
         }
       }
@@ -909,7 +926,10 @@ Wallet.prototype.computeWalletState = async function (
     this.progress = null;
     throw e;
   }
-  this.setUnspentKeyImages(walletDetails.keyImageList);
+  // Not those known to be spent, when the whole chain is scanned again: they would count until
+  // the check below is done. It asks about them too, so one that a reorg gave back returns.
+  var spentOnChain = this.spentOnChain || new Set();
+  this.setUnspentKeyImages(walletDetails.keyImageList.filter((ki) => !spentOnChain.has(ki)));
 
   // The new key images and every unspent one (which already include the new
   // ones: setUnspentKeyImages just added them), each once.
@@ -1080,24 +1100,27 @@ Wallet.prototype.computeWalletState = async function (
         txid: tx.txid,
         confirmed: true,
       };
+      // (scanWholeChain brings transactions that were counted before)
+      var before = this.transactionHistory[tx.txid];
+      var counted = !!(before && before.confirmed);
       if (historyItem.type == "Received") {
         lastPayment = historyItem.amount;
       }
-      if ((historyItem.type == "Mined" || historyItem.type == "Minted" || historyItem.type == "Masternode") && historyItem.amount < "1200000000000") {
+      if (!counted && (historyItem.type == "Mined" || historyItem.type == "Minted" || historyItem.type == "Masternode") && historyItem.amount < "1200000000000") {
           rewardCount = rewardCount + 1;
           rewardTotal = rewardTotal + historyItem.amount;
           lastReward = historyItem.amount;
           lastRewardType = historyItem.type;
       }
-      if (historyItem.type == "Masternode" && historyItem.amount < "600000000000") {
+      if (!counted && historyItem.type == "Masternode" && historyItem.amount < "600000000000") {
         lastMNReward = historyItem.amount;
         rewardMNCount = rewardMNCount + 1;
       }
-      if (historyItem.type == "Minted" && historyItem.amount < "600000000000") {
+      if (!counted && historyItem.type == "Minted" && historyItem.amount < "600000000000") {
         lastStakeReward = historyItem.amount;
         rewardStakeCount = rewardStakeCount + 1;
       }
-      if (historyItem.type == "Mined" && historyItem.amount < "600000000000") {
+      if (!counted && historyItem.type == "Mined" && historyItem.amount < "600000000000") {
         lastPoAReward = historyItem.amount;
         rewardPoACount = rewardPoACount + 1;
       }
@@ -1136,7 +1159,12 @@ Wallet.prototype.computeWalletState = async function (
   currentStatusVal = 5;
   this.currentStatus();
   this.recomputeBalance();
-  cb();
+  try {
+    cb();
+  } catch (e) {
+    // the caller's own error, not a failed scan, which would be tried again and again
+    setTimeout(function () { throw e; }, 0);
+  }
   if (enableDebug == true) {
     var endDate = new Date();
     var totalTime = scanTime + processUTXOTime + genHistoryTime;
@@ -1148,6 +1176,23 @@ Wallet.prototype.computeWalletState = async function (
   this.currentStatus();
 };
 
+function outputId(detail) {
+  return detail.txid + "-" + (detail.utxo && detail.utxo.n);
+}
+
+// Two outputs with the same one-time key have the same key image, so only one of them can ever
+// be spent. Anyone can copy the key of an output of this wallet into a new one: keep the one
+// whose amount is true, and the larger one if both are.
+function betterOutput(known, found) {
+  if (!known || outputId(known) === outputId(found)) return found;
+  var worth = function (d) {
+    return d.txtype != "standard" || utils.amountMatchesCommitment(d.utxo, d.amount) ? Number(d.amount.amount) : -1;
+  };
+  if (worth(found) <= worth(known)) return known;
+  if (known.isOutgoing) found.isOutgoing = true;
+  return found;
+}
+
 // Of these outputs, the unspent ones whose amount isn't what the chain says count as nothing.
 // (Only the unspent: such an output can't be spent. That keeps a big wallet's load short.)
 Wallet.prototype.dropFalseAmounts = async function (keyimages) {
@@ -1155,12 +1200,12 @@ Wallet.prototype.dropFalseAmounts = async function (keyimages) {
   var sliceStart = Date.now();
   for (const ki of keyimages) {
     var detail = this.utxoDetails[ki];
-    if (!this.unspentKeyImages[ki] || !detail || this.checkedAmounts.has(ki) || detail.txtype != "standard") continue;
+    if (!this.unspentKeyImages[ki] || !detail || this.checkedAmounts.has(outputId(detail)) || detail.txtype != "standard") continue;
     if (!utils.amountMatchesCommitment(detail.utxo, detail.amount)) {
       console.log("output " + detail.txid + "-" + detail.utxo.n + ": its amount doesn't match its commitment; not counted");
       detail.amount.amount = 0;
     }
-    this.checkedAmounts.add(ki);
+    this.checkedAmounts.add(outputId(detail));
     if (Date.now() - sliceStart >= 50) {
       await yieldToBrowser();
       sliceStart = Date.now();

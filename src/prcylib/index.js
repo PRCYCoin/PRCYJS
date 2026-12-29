@@ -51,24 +51,29 @@ function CreatePRCYPrivacyTransaction(
 }
 
 // Send the provided raw transaction hex over the apiTXServer: cb({ result, reason }). With
-// unknown: true, the server didn't answer after the transaction was sent to it, so it may
-// have gone out all the same.
+// unknown: true, the server didn't say what became of the transaction after it was sent to
+// it, so it may have gone out all the same.
 function SendRawTransaction(apiTXServer, hex, cb) {
+  var unknown = function (why) {
+    cb({
+      result: false,
+      unknown: true,
+      reason: "no confirmation from the server (" + why + "). The payment may have been sent all the same: " +
+        "wait for the next blocks and check your transactions before you send it again",
+    });
+  };
   http.requestJson({
     url: `${apiTXServer}/api/broadcasttx`,
     method:"POST",
     body: JSON.stringify({rawtx: hex}),
   }, function (parsed) {
-    if (parsed && typeof parsed === "object") return cb(parsed);
-    cb({ result: false, reason: typeof parsed === "string" ? parsed : "the server's answer is not valid" });
-  }, function (failure) {
-    cb({
-      result: false,
-      unknown: true,
-      reason: "no confirmation from the server (" + failure + "). The payment may have been sent all the same: " +
-        "wait for the next blocks and check your transactions before you send it again",
-    });
-  });
+    // a text is no answer of the node: a server also sends one when the node was too slow
+    if (!parsed || typeof parsed !== "object" || parsed.result === undefined) {
+      return unknown(typeof parsed === "string" ? parsed : "its answer is not valid");
+    }
+    if (parsed.unknown && !parsed.result) return unknown(parsed.reason || "the node did not answer");
+    cb(parsed);
+  }, unknown);
 }
 
 // Get decoys from the API server: cb(decoys), or onError(reason)
