@@ -424,7 +424,8 @@ Wallet.prototype.estimateSendAll = function () {
 
 // What consolidate would do now: { coins, payments, coinsAfter, total, fee }, with total (what
 // the joined coins are worth) and fee (the highest it can be) in PRCY. coins is how many are
-// joined, coinsAfter how many spendable coins the wallet then has, those left alone included.
+// joined, coinsAfter how many coins the wallet can then spend, those left alone included (but
+// not a masternode's collateral while LOCK_COLLATERAL is on).
 // payments is 0 when there is nothing to join.
 Wallet.prototype.estimateConsolidate = function () {
   var spendable = this.spendableOutputs();
@@ -435,7 +436,10 @@ Wallet.prototype.estimateConsolidate = function () {
     plan.total += group.selectedValueSum;
     plan.fee += group.fee;
   }
-  plan.coinsAfter = Object.keys(spendable).length - plan.coins + plan.payments;
+  var usable = Object.keys(spendable).filter(function (ki) {
+    return !(config.LOCK_COLLATERAL && spendable[ki].amount.amount == constants.COLLATERAL);
+  });
+  plan.coinsAfter = usable.length - plan.coins + plan.payments;
   plan.total /= constants.COIN;
   plan.fee /= constants.COIN;
   return plan;
@@ -731,6 +735,28 @@ Wallet.prototype.updatePendingState = function (pendingState) {
   }
   if (pendingState.txid) {
     this.pendingBalance[pendingState.txid] = pendingState.amount;
+    if (!this.pendingInputs) this.pendingInputs = {};
+    this.pendingInputs[pendingState.txid] = { keyimages: [...pendingState.outgoings], spentAt: 0 };
+  }
+};
+
+// A pending amount goes when its transaction arrives. One that never will, because its coins
+// were spent by another transaction, stayed pending: that happens when a payment that got no
+// answer was made again, and both had reached the network. It goes once its coins have been
+// spent for 10 blocks without it: a scan can see the spend before the transaction itself.
+Wallet.prototype.dropReplacedPending = function () {
+  var spent = this.spentOnChain || new Set();
+  for (const txid of Object.keys(this.pendingInputs || {})) {
+    var entry = this.pendingInputs[txid];
+    if (this.pendingBalance[txid] === undefined) {
+      delete this.pendingInputs[txid];
+    } else if (entry.keyimages.some((ki) => spent.has(ki))) {
+      if (!entry.spentAt) entry.spentAt = this.currentBlockHeight;
+      else if (this.currentBlockHeight >= entry.spentAt + 10) {
+        delete this.pendingBalance[txid];
+        delete this.pendingInputs[txid];
+      }
+    }
   }
 };
 
@@ -1198,6 +1224,7 @@ Wallet.prototype.computeWalletState = async function (
   currentStatus = "Recomputing your wallet balance";
   currentStatusVal = 5;
   this.currentStatus();
+  this.dropReplacedPending();
   this.recomputeBalance();
   try {
     cb();

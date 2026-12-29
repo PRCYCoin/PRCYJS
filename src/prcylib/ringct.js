@@ -328,11 +328,16 @@ function CreateRingCTTransaction(ins, outs, decoysDetails, privateKeys, ringSize
     true
   );
 
+  // Each decoy goes into one ring only: a coin seen in several rings is not the one spent.
+  // Only when too few are left are they used again.
+  var excludes = Object.assign({}, excludesForAll);
   for (i = 0; i < ins.length; i++) {
+    if (decoysDetails.length - Object.keys(excludes).length < ringSize - 1) {
+      excludes = Object.assign({}, excludesForAll);
+    }
     var inCreated = {};
     inCreated.prevout = {};
     inCreated.decoys = new Array(ringSize - 1);
-    var excludes = JSON.parse(JSON.stringify(excludesForAll));
     var ring = new Array(ringSize);
     var commitmentRing = new Array(ringSize);
     for (var j = 0; j < ringSize; j++) {
