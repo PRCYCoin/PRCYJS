@@ -4,6 +4,7 @@ const conv = require("binstring");
 const secp256k1 = require("secp256k1");
 const Constants = require('./constants');
 const BigInteger = require('bigi');
+const randomBytes = require("crypto-browserify").randomBytes;
 const EC = require("elliptic").ec;
 const ec = new EC("secp256k1");
 const ecparams = ec.curve;
@@ -163,13 +164,30 @@ function decodePrivacyAddress(address) {
   return { pubview: pubview, pubspend: pubspend, paymentID: paymentID };
 }
 
-const genRanHex = (size) =>
-  [...Array(size)]
-    .map(() => Math.floor(Math.random() * 16).toString(16))
-    .join("");
+// Random numbers for keys come from the system's secure generator (in a browser
+// crypto.getRandomValues), or not at all: randomBytes throws where there is none. They were
+// made with Math.random(), which is not made for secrets, and every payment uses them for
+// its one-time keys, blinding factors and signature.
+const genRanHex = (size) => randomBytes(Math.ceil(size / 2)).toString("hex").slice(0, size);
 
+// 32 random bytes that are a valid private key (all but one in 2^128 are).
 function generateRandom32Bytes() {
-  return Buffer.from(genRanHex(64), "hex");
+  var bytes;
+  do {
+    bytes = randomBytes(32);
+  } while (!secp256k1.privateKeyVerify(Uint8Array.from(bytes)));
+  return Buffer.from(bytes);
+}
+
+// A random whole number from 0 to max - 1, each as likely as the others.
+function randomInt(max) {
+  if (!Number.isInteger(max) || max < 1 || max > 0x100000000) throw new Error("randomInt: invalid range");
+  var limit = 0x100000000 - (0x100000000 % max);
+  var value;
+  do {
+    value = randomBytes(4).readUInt32BE(0);
+  } while (value >= limit);
+  return value % max;
 }
 
 // Create commitment using the amount and blind
@@ -242,9 +260,13 @@ function toPubkeyFormat(input) {
 }
 
 function selectRandomIndex(max, excludes) {
-  var selected = Math.floor(Math.random() * max);
+  var free = 0;
+  for (var i = 0; i < max; i++) if (!excludes[i]) free++;
+  // (with none left this never came back, and the page froze)
+  if (free === 0) throw new Error("not enough decoys");
+  var selected = randomInt(max);
   while(excludes[selected]) {
-    selected = Math.floor(Math.random() * max);
+    selected = randomInt(max);
   }
   return selected;
 }
@@ -473,6 +495,7 @@ module.exports = {
   generateIntegratedPrivacyAddress: generateIntegratedPrivacyAddress,
   genRanHex: genRanHex,
   generateRandom32Bytes: generateRandom32Bytes,
+  randomInt: randomInt,
   createCommitment: createCommitment,
   numToVarInt: numToVarInt,
   bytesToWords: bytesToWords,
