@@ -91,6 +91,35 @@ Wallet.prototype.currentProgress = function () {
   return p ? { step: p.step, done: p.done, total: p.total } : null;
 }
 
+// Where the wallet stands on the server before its transactions arrive, for the
+// loader, or null when there is nothing to tell:
+//   { state: "queued" }                  the scan waits for a free scanner
+//   { state: "scanning", done, total }   the scan runs: done of total parts of the chain
+//   { state: "preparing" }               the chain is scanned; the server prepares the
+//                                        wallet's transactions
+// A server without the scan-progress patch says none of it: null, except "preparing"
+// for an answer that takes more than 20 seconds (a "still scanning" answer is
+// immediate; a wallet's transactions can take minutes). Doesn't log.
+Wallet.prototype.currentScanProgress = function () {
+  if (this.scanRequestAt && Date.now() - this.scanRequestAt > 20000) {
+    return { state: "preparing" };
+  }
+  var s = this.scanState;
+  return s ? Object.assign({}, s) : null;
+}
+
+// The "still scanning" answer's news (scanWallet in the PRCY-Scanner's app.js).
+function scanStateOf(parsed) {
+  if (parsed.preparing) return { state: "preparing" };
+  if (parsed.queued) return { state: "queued" };
+  var p = parsed.progress;
+  if (p && typeof p.done === "number" && typeof p.total === "number" && p.total > 0 && p.done >= 0) {
+    if (p.done >= p.total) return { state: "preparing" };
+    return { state: "scanning", done: p.done, total: p.total };
+  }
+  return null;
+}
+
 // Get the current 24 word Mnemonic Recovery Phrase
 Wallet.prototype.getMnemonics = function () {
   return mnemonics;
@@ -318,6 +347,8 @@ function Wallet(input, apiServer, network, masterseed) {
   this.isScanning = false;
   this.scanFailures = 0;
   this.progress = null;
+  this.scanState = null;
+  this.scanRequestAt = 0;
   this.currentBlockHeight = 0;
   this.updateBlockcount();
   this.getViewPath();
@@ -523,10 +554,13 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
     },
   };
   var wl = this;
+  wl.scanRequestAt = Date.now();
   requestFromServer(options, function (parsed) {
+    wl.scanRequestAt = 0;
     wl.scanFailures = 0;
     currentStatus = "Currently scanning the chain for your transactions. If this is the first time you are using this wallet, it may take up to 20 minutes to complete";
     currentStatusVal = 2;
+    wl.scanState = parsed.scanning ? scanStateOf(parsed) : null;
     if (parsed.scanning) {
       setTimeout(() => {
         wl.currentStatus();
@@ -553,6 +587,7 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
       });
     }
   }, function (failure) {
+    wl.scanRequestAt = 0;
     retryScan(wl, cb, failure);
   });
 };
