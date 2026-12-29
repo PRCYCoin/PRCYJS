@@ -64,13 +64,14 @@ const selectCoins = function (coinMap, sendAmount, ringSize, numOut) {
 // Every coin, to empty a wallet: { groups, dust }. A group is what one transaction spends, with
 // a single output and no change: { selectedCoins, selectedValueSum, fee }. The largest coins go
 // first. dust: { coins, amount } of the coins that cost more to spend than they are worth.
-const groupAllCoins = function (coinMap, ringSize) {
+// keepCollateral: leave a masternode's collateral alone (default: as LOCK_COLLATERAL says).
+const groupAllCoins = function (coinMap, ringSize, keepCollateral = config.LOCK_COLLATERAL) {
     const feeFor = (numIn) => utils.ComputeFee(numIn, 1, ringSize);
     const dust = {coins: 0, amount: 0};
     const coins = [];
     for (const ki of Object.keys(coinMap)) {
         const amount = coinMap[ki];
-        if (!(amount > 0) || (amount == constants.COLLATERAL && config.LOCK_COLLATERAL)) continue;
+        if (!(amount > 0) || (amount == constants.COLLATERAL && keepCollateral)) continue;
         coins.push({ki: ki, amount: amount});
     }
     coins.sort((c1, c2) => c2.amount - c1.amount);
@@ -96,7 +97,16 @@ const groupAllCoins = function (coinMap, ringSize) {
     return {groups: groups, dust: dust};
 }
 
+// The coins to join into fewer ones: { groups, dust } as above. A masternode's collateral is
+// never touched, whatever LOCK_COLLATERAL says. A coin that would be alone in its transaction
+// is left as it is: sending it would cost a fee and join nothing.
+const groupCoinsToJoin = function (coinMap, ringSize) {
+    const plan = groupAllCoins(coinMap, ringSize, true);
+    return {groups: plan.groups.filter((group) => group.selectedCoins.length > 1), dust: plan.dust};
+}
+
 module.exports = {
     selectCoins,
-    groupAllCoins
+    groupAllCoins,
+    groupCoinsToJoin
 };

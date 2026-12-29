@@ -93,6 +93,36 @@ function GetDecoys(apiServer, howmany, cb, onError) {
   });
 }
 
+// The most decoys the server gives in one answer.
+const DECOYS_PER_REQUEST = 600;
+
+// Enough different decoys that no ring of a payment with numIn inputs needs one that another
+// ring has: cb(decoys), or onError(reason). It was always 200, while 48 inputs take about 1,400:
+// the decoys came back in ring after ring, and the coins really spent stood out as the ones that
+// were there only once. A chain with too few outputs gives what it has.
+function GetDecoysFor(apiServer, numIn, ringSize, cb, onError) {
+  // (one more per input: the server may offer the coins being spent, which are left out)
+  var needed = numIn * ringSize;
+  var requests = Math.ceil(needed / (DECOYS_PER_REQUEST * 0.8)) + 2;
+  var have = new Map();
+  var failures = 0;
+  var ask = function () {
+    var missing = Math.ceil((needed - have.size) * 1.1) + 5;
+    GetDecoys(apiServer, Math.min(DECOYS_PER_REQUEST, Math.max(200, missing)), function (decoys) {
+      var before = have.size;
+      for (const d of decoys) have.set(d.txid + "-" + d.utxo.n, d);
+      requests--;
+      if (have.size >= needed || have.size === before || requests <= 0) return cb([...have.values()]);
+      ask();
+    }, function (reason) {
+      // nothing is sent yet: asking once more is safe, and many payments in a row are many requests
+      if (++failures > 1) return onError(reason);
+      setTimeout(ask, 1000);
+    });
+  };
+  ask();
+}
+
 // The coins and the fee for a payment of `amount`, a whole number of the smallest unit: see
 // SimpleCoinSelect.selectCoins. ringSize 32, the largest used, gives the highest fee.
 function SelectForPayment(allUnspents, amount, ringSize) {
@@ -102,6 +132,12 @@ function SelectForPayment(allUnspents, amount, ringSize) {
 // Every coin, in groups that one transaction each can spend: see SimpleCoinSelect.groupAllCoins.
 function SelectAll(allUnspents) {
   return SimpleCoinSelect.groupAllCoins(amountsOf(allUnspents), 32);
+}
+
+// The coins that can be joined, in groups that one transaction each can spend: see
+// SimpleCoinSelect.groupCoinsToJoin.
+function SelectToJoin(allUnspents) {
+  return SimpleCoinSelect.groupCoinsToJoin(amountsOf(allUnspents), 32);
 }
 
 function amountsOf(allUnspents) {
@@ -241,7 +277,7 @@ function MakeTransaction(
       pendingAmount += amount;
     }
 
-    GetDecoys(apiServer, 200, guarded(function (decoysDetails) {
+    GetDecoysFor(apiServer, ins.length, ringSize, guarded(function (decoysDetails) {
       if (decoysDetails.length < ringSize) return fail("the server sent too few decoys");
       CreatePRCYPrivacyTransaction(apiServer, ins, outs, decoysDetails, privateKeys, ringSize, guarded(function (tx) {
         if (!tx.vin) return fail("the transaction could not be made");
@@ -259,5 +295,6 @@ module.exports = {
     CreateSweepTransaction,
     SelectForPayment,
     SelectAll,
+    SelectToJoin,
     GetDecoys
 }
