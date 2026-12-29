@@ -61,6 +61,42 @@ const selectCoins = function (coinMap, sendAmount, ringSize, numOut) {
     return {error: "insufficient"};
 }
 
+// Every coin, to empty a wallet: { groups, dust }. A group is what one transaction spends, with
+// a single output and no change: { selectedCoins, selectedValueSum, fee }. The largest coins go
+// first. dust: { coins, amount } of the coins that cost more to spend than they are worth.
+const groupAllCoins = function (coinMap, ringSize) {
+    const feeFor = (numIn) => utils.ComputeFee(numIn, 1, ringSize);
+    const dust = {coins: 0, amount: 0};
+    const coins = [];
+    for (const ki of Object.keys(coinMap)) {
+        const amount = coinMap[ki];
+        if (!(amount > 0) || (amount == constants.COLLATERAL && config.LOCK_COLLATERAL)) continue;
+        coins.push({ki: ki, amount: amount});
+    }
+    coins.sort((c1, c2) => c2.amount - c1.amount);
+    const groups = [];
+    let group = null;
+    for (const coin of coins) {
+        const full = !group || group.selectedCoins.length >= constants.MAX_TX_INPUTS;
+        // what this coin adds to the fee: that of a transaction of its own, or of one more input
+        const cost = full ? feeFor(1) : feeFor(group.selectedCoins.length + 1) - group.fee;
+        if (coin.amount <= cost) {
+            dust.coins++;
+            dust.amount += coin.amount;
+            continue;
+        }
+        if (full) {
+            group = {selectedCoins: [], selectedValueSum: 0, fee: 0};
+            groups.push(group);
+        }
+        group.selectedCoins.push(coin.ki);
+        group.selectedValueSum += coin.amount;
+        group.fee = feeFor(group.selectedCoins.length);
+    }
+    return {groups: groups, dust: dust};
+}
+
 module.exports = {
-    selectCoins
+    selectCoins,
+    groupAllCoins
 };

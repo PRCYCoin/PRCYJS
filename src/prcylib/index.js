@@ -3,6 +3,7 @@ const Bulletproofs = require("./bulletproofs");
 const config = require("./config");
 const http = require("./http");
 const SimpleCoinSelect = require("../coinselection/simple");
+const feeutils = require("../coinselection/utils");
 const utils = require('./utils')
 const constants = require('../prcylib/constants');
 
@@ -90,22 +91,81 @@ function GetDecoys(apiServer, howmany, cb, onError) {
 // The coins and the fee for a payment of `amount`, a whole number of the smallest unit: see
 // SimpleCoinSelect.selectCoins. ringSize 32, the largest used, gives the highest fee.
 function SelectForPayment(allUnspents, amount, ringSize) {
+  return SimpleCoinSelect.selectCoins(amountsOf(allUnspents), amount, ringSize || 32, 2);
+}
+
+// Every coin, in groups that one transaction each can spend: see SimpleCoinSelect.groupAllCoins.
+function SelectAll(allUnspents) {
+  return SimpleCoinSelect.groupAllCoins(amountsOf(allUnspents), 32);
+}
+
+function amountsOf(allUnspents) {
   var coinMap = {};
   for (const ki of Object.keys(allUnspents)) {
     coinMap[ki] = allUnspents[ki].amount.amount;
   }
-  return SimpleCoinSelect.selectCoins(coinMap, amount, ringSize || 32, 2);
+  return coinMap;
 }
 
 // Create a Full Transaction providing: All Unspent UTXOs, a recipent Stealth Address, amount
 // (a whole number of the smallest unit) and change address:
-// cb(tx, pendingAmount, outGoingKeyImages, fee), or onError(reason); one of them, once.
+// cb(tx, pendingAmount, outGoingKeyImages, fee, amount), or onError(reason); one of them, once.
 function CreateFullTransaction(
   apiServer,
   allUnspents,
   recipient,
   amount,
   changeAddress,
+  cb,
+  onError
+) {
+  MakeTransaction(apiServer, allUnspents, recipient, changeAddress, function (ringSize) {
+    if (!Number.isSafeInteger(amount) || amount <= 0) throw new Error("the amount is not valid");
+    var selection = SelectForPayment(allUnspents, amount, ringSize);
+    if (selection.error == "too many inputs") {
+      // (the figure for the largest ring size: right whatever the next attempt draws)
+      selection = SelectForPayment(allUnspents, amount);
+      throw new Error(
+        "this amount needs more than " + constants.MAX_TX_INPUTS + " of your coins, the most one transaction can spend. " +
+        "You can send up to " + selection.maximum / constants.COIN + " PRCY at once. To send more, first send your balance " +
+        "to your own address in parts: that joins the small coins"
+      );
+    }
+    if (selection.error) throw new Error("there are not enough spendable coins for this amount and the fee");
+    selection.amount = amount;
+    return selection;
+  }, cb, onError);
+}
+
+// Create a Transaction that spends all of the given coins (MAX_TX_INPUTS at most) and sends
+// what they are worth, less the fee, to the recipient. It has one output and no change.
+// cb(tx, pendingAmount, outGoingKeyImages, fee, amount), or onError(reason); one of them, once.
+function CreateSweepTransaction(
+  apiServer,
+  coins,
+  recipient,
+  changeAddress,
+  cb,
+  onError
+) {
+  MakeTransaction(apiServer, coins, recipient, changeAddress, function (ringSize) {
+    var kis = Object.keys(coins);
+    if (!kis.length || kis.length > constants.MAX_TX_INPUTS) throw new Error("one transaction can't spend these coins");
+    var sum = kis.reduce(function (all, ki) { return all + coins[ki].amount.amount; }, 0);
+    var fee = feeutils.ComputeFee(kis.length, 1, ringSize);
+    if (!(sum > fee)) throw new Error("these coins are worth less than the fee");
+    return { selectedCoins: kis, selectedValueSum: sum, fee: fee, amount: sum - fee };
+  }, cb, onError);
+}
+
+// The part both have in common. choose(ringSize) returns the coins, the fee and the amount to
+// send, or throws an Error with the reason why not.
+function MakeTransaction(
+  apiServer,
+  allUnspents,
+  recipient,
+  changeAddress,
+  choose,
   cb,
   onError
 ) {
@@ -130,24 +190,14 @@ function CreateFullTransaction(
   };
 
   guarded(function () {
-    if (!Number.isSafeInteger(amount) || amount <= 0) return fail("the amount is not valid");
     var ringSize = utils.randomInt(5) + 28;
     if (enableDebug == true) {
       console.log("Creating Transaction");
       console.log("Using Ring Size: " + ringSize);
     }
 
-    var selection = SelectForPayment(allUnspents, amount, ringSize);
-    if (selection.error == "too many inputs") {
-      // (the figure for the largest ring size: right whatever the next attempt draws)
-      selection = SelectForPayment(allUnspents, amount);
-      return fail(
-        "this amount needs more than " + constants.MAX_TX_INPUTS + " of your coins, the most one transaction can spend. " +
-        "You can send up to " + selection.maximum / constants.COIN + " PRCY at once. To send more, first send your balance " +
-        "to your own address in parts: that joins the small coins"
-      );
-    }
-    if (selection.error) return fail("there are not enough spendable coins for this amount and the fee");
+    var selection = choose(ringSize);
+    var amount = selection.amount;
 
     // create ins
     var ins = [];
@@ -191,7 +241,7 @@ function CreateFullTransaction(
       CreatePRCYPrivacyTransaction(apiServer, ins, outs, decoysDetails, privateKeys, ringSize, guarded(function (tx) {
         if (!tx.vin) return fail("the transaction could not be made");
         ended = true;
-        cb(tx, pendingAmount, outGoingKeyImages, selection.fee);
+        cb(tx, pendingAmount, outGoingKeyImages, selection.fee, amount);
       }), fail);
     }), fail);
   })();
@@ -201,6 +251,8 @@ module.exports = {
     CreatePRCYPrivacyTransaction,
     SendRawTransaction,
     CreateFullTransaction,
+    CreateSweepTransaction,
     SelectForPayment,
+    SelectAll,
     GetDecoys
 }

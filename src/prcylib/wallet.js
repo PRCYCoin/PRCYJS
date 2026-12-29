@@ -351,6 +351,8 @@ function Wallet(input, apiServer, network, masterseed) {
   this.txKeyImageMap = {};
   this.scannedHeight = 0;
   this.pendingBalance = {};
+  // the running sendAll: see sendAllProgress
+  this.sendingAll = null;
   this.transactionHistory = {};
   this.isScanning = false;
   this.scanFailures = 0;
@@ -390,6 +392,57 @@ Wallet.prototype.estimatePayment = function (amount) {
   }
 };
 
+// What sendAll would send now: { total, fee, amount, payments, coins, left }, amounts in PRCY.
+// total is what the coins are worth, fee the highest it can be, amount what then arrives.
+// payments is how many transactions that takes: 0 when there is nothing to send. left is what
+// stays in the wallet: { collateral, immature, pending, dust }. collateral is 0 when
+// LOCK_COLLATERAL is off; dust is coins worth less than it costs to spend them.
+Wallet.prototype.estimateSendAll = function () {
+  var spendable = this.spendableOutputs();
+  var plan = prcyindex.SelectAll(spendable);
+  var all = 0, total = 0, fee = 0, coins = 0;
+  for (const ki of Object.keys(spendable)) all += spendable[ki].amount.amount;
+  for (const group of plan.groups) {
+    total += group.selectedValueSum;
+    fee += group.fee;
+    coins += group.selectedCoins.length;
+  }
+  return {
+    total: total / constants.COIN,
+    fee: fee / constants.COIN,
+    amount: (total - fee) / constants.COIN,
+    payments: plan.groups.length,
+    coins: coins,
+    left: {
+      collateral: (all - total - plan.dust.amount) / constants.COIN,
+      immature: (this.immature || 0) / constants.COIN,
+      pending: (this.pending || 0) / constants.COIN,
+      dust: plan.dust.amount / constants.COIN,
+    },
+  };
+};
+
+const BAD_ADDRESS = "the address is not a valid PRCY address: check it for typing errors";
+
+function isAddress(destination) {
+  try {
+    return !!utils.decodePrivacyAddress(String(destination));
+  } catch (e) {
+    return false; // a character that isn't base58
+  }
+}
+
+// The one-time private key of each of these outputs, which spending them needs.
+function addSpendKeys(wl, coins) {
+  for (const ki of Object.keys(coins)) {
+    coins[ki].oneTimePk = utils.computePrivateKeyFromTxPub(
+      wl.viewPrivKey,
+      wl.extendedSpendKey.privateKey,
+      coins[ki].utxo.txpubkey
+    );
+  }
+}
+
 // Create a Raw Transaction to a destination Stealth Address for n amount in PRCY:
 // cb(tx, changeAmount, outgoingKeyImages, fee). onError(reason) on any failure; without it,
 // what is wrong with the input is thrown, and a later failure is only logged.
@@ -404,27 +457,16 @@ Wallet.prototype.createRawTransaction = function (destination, amount, cb, onErr
   } catch (e) {
     return refuse(e.message);
   }
-  var decoded = false;
-  try {
-    decoded = utils.decodePrivacyAddress(String(destination));
-  } catch (e) {
-    // a character that isn't base58
-  }
-  if (!decoded) return refuse("the address is not a valid PRCY address: check it for typing errors");
-  // Check for Spendable amount with a bit of padding for fees
-  if (!(this.spendable > units + 0.1 * constants.COIN)) {
-    return refuse("Insufficient funds! Please include 0.1 PRCY for fee.");
+  if (!isAddress(destination)) return refuse(BAD_ADDRESS);
+  // (it had to be 0.1 PRCY less than that, so a wallet could not be emptied. The coins are
+  // chosen for the amount and the exact fee, and refused if they don't cover both.)
+  if (!(this.spendable > units)) {
+    return refuse("Insufficient funds! The amount and the fee are more than your spendable balance.");
   }
 
   var allUnspentUTXOs = this.spendableOutputs();
   try {
-    for (const ki of Object.keys(allUnspentUTXOs)) {
-      allUnspentUTXOs[ki].oneTimePk = utils.computePrivateKeyFromTxPub(
-        this.viewPrivKey,
-        this.extendedSpendKey.privateKey,
-        allUnspentUTXOs[ki].utxo.txpubkey
-      );
-    }
+    addSpendKeys(this, allUnspentUTXOs);
   } catch (e) {
     return refuse((e && e.message) || String(e));
   }
@@ -456,57 +498,154 @@ Wallet.prototype.broadcastTransaction = function (tx, cb) {
 // Send n amount to destination Stealth Address: cb({ success: true, txid, fee }) with the fee
 // paid, in PRCY, or cb({ success: false, reason }), always one of them. (Most failures never
 // called back, and the page waited for ever: a mistyped address, a server error, no usable
-// coins.)
+// coins.) A failure with unknown: true may have been sent all the same.
 Wallet.prototype.sendTo = function (destination, amount, cb) {
   var wl = this;
-  var isSelfPayment = destination == this.address;
   var fail = function (reason) {
     cb({ success: false, reason: reason });
     if (enableDebug == true) {
       console.log("Error: " + reason);
     }
   };
-  this.createRawTransaction(destination, amount, function (
-    tx,
-    changeAmount,
-    outgoingKeyImages,
-    fee
-  ) {
-    var hex;
-    try {
-      hex = Buffer.from(tx.serialize()).toString("hex");
-    } catch (e) {
-      return fail((e && e.message) || String(e));
-    }
-    wl.broadcastTransaction(hex, function (ret) {
-      if (ret.result) {
-        // Update pending balance
-        var pendingState = {};
-        pendingState.outgoings = outgoingKeyImages;
-        if (changeAmount > 0) {
-          pendingState.amount = changeAmount;
-          pendingState.txid = tx.getTxId().reverse().toString("hex");
-        }
-        wl.updatePendingState(pendingState);
-
-        var historyItem = {
-          type: isSelfPayment ? "Self Payment" : "Sent",
-          amount: utils.parseAmount(amount),
-          timestamp: Math.floor(Date.now() / 1000),
-          txid: Buffer.from(tx.getTxId()).reverse().toString("hex"),
-          confirmed: false,
-        };
-        wl.transactionHistory[historyItem.txid] = historyItem;
-        cb({ success: true, txid: historyItem.txid, fee: fee / constants.COIN });
-        if (enableDebug == true) {
-          console.log("TXID: " + historyItem.txid);
-          console.log("Explorer Link: https://explorer.prcycoin.com/tx/" + historyItem.txid);
-        }
-      } else {
-        fail(ret.reason || "the node refused the transaction");
-      }
-    });
+  if (this.sendingAll) return fail(ALREADY_SENDING);
+  this.createRawTransaction(destination, amount, function (tx, changeAmount, outgoingKeyImages, fee) {
+    broadcastPayment(wl, destination, utils.parseAmount(amount), tx, changeAmount, outgoingKeyImages, fee, cb);
   }, fail);
+};
+
+const ALREADY_SENDING = "your whole balance is being sent right now. Wait until that is done";
+
+// Send a finished payment of `units` to the network, and note it in the wallet: cb as sendTo's.
+function broadcastPayment(wl, destination, units, tx, changeAmount, outgoingKeyImages, fee, cb) {
+  var isSelfPayment = destination == wl.address;
+  var hex;
+  try {
+    hex = Buffer.from(tx.serialize()).toString("hex");
+  } catch (e) {
+    return cb({ success: false, reason: (e && e.message) || String(e) });
+  }
+  wl.broadcastTransaction(hex, function (ret) {
+    if (ret.result) {
+      // Update pending balance
+      var pendingState = {};
+      pendingState.outgoings = outgoingKeyImages;
+      if (changeAmount > 0) {
+        pendingState.amount = changeAmount;
+        pendingState.txid = tx.getTxId().reverse().toString("hex");
+      }
+      wl.updatePendingState(pendingState);
+
+      var historyItem = {
+        type: isSelfPayment ? "Self Payment" : "Sent",
+        amount: units,
+        timestamp: Math.floor(Date.now() / 1000),
+        txid: Buffer.from(tx.getTxId()).reverse().toString("hex"),
+        confirmed: false,
+      };
+      wl.transactionHistory[historyItem.txid] = historyItem;
+      cb({ success: true, txid: historyItem.txid, fee: fee / constants.COIN });
+      if (enableDebug == true) {
+        console.log("TXID: " + historyItem.txid);
+        console.log("Explorer Link: https://explorer.prcycoin.com/tx/" + historyItem.txid);
+      }
+    } else {
+      var failure = { success: false, reason: ret.reason || "the node refused the transaction" };
+      if (ret.unknown) failure.unknown = true;
+      cb(failure);
+      if (enableDebug == true) {
+        console.log("Error: " + failure.reason);
+      }
+    }
+  });
+}
+
+// Send the whole spendable balance to destination Stealth Address, so that nothing is left of
+// it: the fees come out of the amount, and there is no change. A transaction can spend
+// constants.MAX_TX_INPUTS coins, so a wallet with more takes several payments, one after the
+// other; each spends coins of its own, so none has to wait for the one before to confirm. The
+// address can be the wallet's own: that joins small coins into larger ones.
+// What estimateSendAll says is `left` stays: a masternode's collateral (LOCK_COLLATERAL),
+// immature and pending coins, and dust.
+//
+// onProgress({ done, total, amount, fee }), optional, is called before each payment, with what
+// is sent so far. sendAllProgress() returns the same at any time, and stopSendAll() ends it.
+// cb(result), once: { success, txids, amount, fee, payments }, with what was really sent (in
+// PRCY) and the number of payments planned. success is false when not all were sent: then there
+// is a `reason`, and stopped: true or unknown: true (see sendTo) where that applies. What
+// wasn't sent is still in the wallet, and sendAll can be called again.
+Wallet.prototype.sendAll = function (destination, cb, onProgress) {
+  var wl = this;
+  var groups = [], txids = [], amount = 0, fee = 0;
+  var sofar = function (more) {
+    return Object.assign({ amount: amount / constants.COIN, fee: fee / constants.COIN }, more);
+  };
+  var refuse = function (reason) {
+    cb(sofar({ success: false, reason: reason, txids: txids, payments: groups.length }));
+  };
+  if (this.sendingAll) return refuse(ALREADY_SENDING);
+  if (!isAddress(destination)) return refuse(BAD_ADDRESS);
+  groups = prcyindex.SelectAll(this.spendableOutputs()).groups;
+  if (!groups.length) return refuse("there are no spendable coins to send");
+
+  var run = this.sendingAll = { progress: sofar({ done: 0, total: groups.length }), stop: false };
+  var end = function (result) {
+    if (wl.sendingAll !== run) return;
+    wl.sendingAll = null;
+    cb(sofar(Object.assign({ txids: txids, payments: groups.length }, result)));
+  };
+  var fail = function (reason) {
+    end({ success: false, reason: reason });
+  };
+  var pay = function (i, coins) {
+    addSpendKeys(wl, coins);
+    prcyindex.CreateSweepTransaction(wl.apiServer, coins, destination, wl.address, function (
+      tx,
+      changeAmount,
+      outgoingKeyImages,
+      paidFee,
+      units
+    ) {
+      broadcastPayment(wl, destination, units, tx, changeAmount, outgoingKeyImages, paidFee, function (ret) {
+        if (!ret.success) return end(ret);
+        txids.push(ret.txid);
+        amount += units;
+        fee += paidFee;
+        next(i + 1);
+      });
+    }, fail);
+  };
+  var next = function (i) {
+    if (i == groups.length) return end({ success: true });
+    // of the coins planned, those still there: a scan can find that one was spent elsewhere
+    var spendable = wl.spendableOutputs(), coins = {};
+    for (const ki of groups[i].selectedCoins) {
+      if (spendable[ki]) coins[ki] = spendable[ki];
+    }
+    if (!prcyindex.SelectAll(coins).groups.length) return next(i + 1);
+    if (run.stop) return end({ success: false, stopped: true, reason: "stopped" });
+    run.progress = sofar({ done: i, total: groups.length });
+    if (onProgress) onProgress(run.progress);
+    // Making a transaction keeps the browser busy for some seconds: let it draw first.
+    setTimeout(function () {
+      try {
+        pay(i, coins);
+      } catch (e) {
+        fail((e && e.message) || String(e));
+      }
+    }, 50);
+  };
+  next(0);
+};
+
+// While sendAll runs: { done, total, amount, fee, stopping }, else null. Doesn't log.
+Wallet.prototype.sendAllProgress = function () {
+  var run = this.sendingAll;
+  return run ? Object.assign({ stopping: run.stop }, run.progress) : null;
+};
+
+// Ends a running sendAll after the payment it is working on.
+Wallet.prototype.stopSendAll = function () {
+  if (this.sendingAll) this.sendingAll.stop = true;
 };
 
 // The block this wallet's scans started at, when it was restored from a later block or date
