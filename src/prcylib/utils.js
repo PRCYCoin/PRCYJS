@@ -4,6 +4,7 @@ const conv = require("binstring");
 const secp256k1 = require("secp256k1");
 const Constants = require('./constants');
 const BigInteger = require('bigi');
+const randomBytes = require("crypto-browserify").randomBytes;
 const EC = require("elliptic").ec;
 const ec = new EC("secp256k1");
 const ecparams = ec.curve;
@@ -19,7 +20,7 @@ function numToVarInt(num) {
   if (num < 253) return [num];
   else if (num < 65536) return [253].concat([...numToBytes(num, 2)]);
   else if (num < 4294967296) return [254].concat([...numToBytes(num, 4)]);
-  else return [253].concat([...numToBytes(num, 8)]);
+  else return [255].concat([...numToBytes(num, 8)]);
 }
 
 // TODO(shtylman) crypto sha uses this also
@@ -163,13 +164,30 @@ function decodePrivacyAddress(address) {
   return { pubview: pubview, pubspend: pubspend, paymentID: paymentID };
 }
 
-const genRanHex = (size) =>
-  [...Array(size)]
-    .map(() => Math.floor(Math.random() * 16).toString(16))
-    .join("");
+// Random numbers for keys come from the system's secure generator (in a browser
+// crypto.getRandomValues), or not at all: randomBytes throws where there is none. They were
+// made with Math.random(), which is not made for secrets, and every payment uses them for
+// its one-time keys, blinding factors and signature.
+const genRanHex = (size) => randomBytes(Math.ceil(size / 2)).toString("hex").slice(0, size);
 
+// 32 random bytes that are a valid private key (all but one in 2^128 are).
 function generateRandom32Bytes() {
-  return Buffer.from(genRanHex(64), "hex");
+  var bytes;
+  do {
+    bytes = randomBytes(32);
+  } while (!secp256k1.privateKeyVerify(Uint8Array.from(bytes)));
+  return Buffer.from(bytes);
+}
+
+// A random whole number from 0 to max - 1, each as likely as the others.
+function randomInt(max) {
+  if (!Number.isInteger(max) || max < 1 || max > 0x100000000) throw new Error("randomInt: invalid range");
+  var limit = 0x100000000 - (0x100000000 % max);
+  var value;
+  do {
+    value = randomBytes(4).readUInt32BE(0);
+  } while (value >= limit);
+  return value % max;
 }
 
 // Create commitment using the amount and blind
@@ -242,9 +260,13 @@ function toPubkeyFormat(input) {
 }
 
 function selectRandomIndex(max, excludes) {
-  var selected = Math.floor(Math.random() * max);
+  var free = 0;
+  for (var i = 0; i < max; i++) if (!excludes[i]) free++;
+  // (with none left this never came back, and the page froze)
+  if (free === 0) throw new Error("not enough decoys");
+  var selected = randomInt(max);
   while(excludes[selected]) {
-    selected = Math.floor(Math.random() * max);
+    selected = randomInt(max);
   }
   return selected;
 }
@@ -255,7 +277,7 @@ function computeTxFee(numIn, numOut, ringSize) {
   var txoutSize = 8 + 35 + 33 + 32 + 32 + 32 + 33;
   var bpSize = numOut == 1 ? 675 : 738;
   var txSize =  4 + numIn * txinSize + numOut * txoutSize + 4 + 1 + 8 + 4 + bpSize + 8 + 32 + (numIn + 1) * (ringSize + 1) * 32 + 33;
-  return constants.COIN + Math.floor(10000000.0 * (txSize/1000.0));
+  return Constants.COIN + Math.floor(10000000.0 * (txSize/1000.0));
 }
 
 function validateArrayType(input, errorMessage, allowEmpty) {
@@ -266,6 +288,21 @@ function validateArrayType(input, errorMessage, allowEmpty) {
   if (!isValid && !Array.isArray(input)) {
     throw errorMessage + ' must be array typed, actual type ' + typeof input;
   }
+}
+
+// An amount in PRCY, as typed ("1.15") or as a number, in the smallest unit (115000000), a
+// whole number. Throws an Error with the reason. Not 100000000 * 1.15: that is
+// 114999999.99999999, and a transaction made with it doesn't add up, so the node refused it.
+function parseAmount(amount) {
+  var text = typeof amount === "number" ? (/e/i.test(String(amount)) ? amount.toFixed(8) : String(amount)) : String(amount == null ? "" : amount).trim();
+  var parts = /^([0-9]*)(?:\.([0-9]*))?$/.exec(text);
+  if (!parts || !(parts[1] || parts[2])) throw new Error("the amount is not a number");
+  var fraction = (parts[2] || "").replace(/0+$/, "");
+  if (fraction.length > 8) throw new Error("an amount can have 8 decimals at most");
+  var units = Number(parts[1] || "0") * 100000000 + Number(fraction.padEnd(8, "0"));
+  if (!Number.isSafeInteger(units)) throw new Error("the amount is too large");
+  if (units === 0) throw new Error("the amount is zero");
+  return units;
 }
 
 function toPRCY(amount) {
@@ -374,6 +411,22 @@ function decodeAmountAndMask(view, utxo, txtype) {
   }
 }
 
+// Whether an output's amount and blinding factor, as decrypted, are what its commitment on the
+// chain says. Whoever sends coins writes the encrypted amount, and can write anything there;
+// the commitment is what the network checks. Without this, coins that don't exist were shown.
+// Compared by the x coordinate: the opposite point commits to a negative amount, which the
+// range proof rules out. An output sent without a commitment passes (nothing to compare).
+function amountMatchesCommitment(utxo, amount) {
+  if (!utxo.commitment) return true;
+  try {
+    if (!Number.isSafeInteger(amount.amount) || amount.amount <= 0) return false;
+    var computed = createCommitment(String(amount.amount), Buffer.from(amount.blind));
+    return Buffer.from(computed).slice(1).toString("hex") === String(utxo.commitment).slice(2).toLowerCase();
+  } catch (e) {
+    return false;
+  }
+}
+
 // Compute Key Images from the provided Private Key
 function computeKeyImage(privateKey) {
   var decodedPrivateKey = privateKey;
@@ -438,7 +491,6 @@ function computeUTXODetails(view, spend, utxos) {
     var ki = computeKeyImage(pk);
     ki = ki.reverse();
     ki = Buffer.from(ki).toString("hex");
-    keyImageList = keyImageList + "-" + ki;
     var amount = decodeAmountAndMask(view, utxo.utxo, utxo.txtype);
     var obj = {
       utxo: utxo.utxo,
@@ -473,6 +525,7 @@ module.exports = {
   generateIntegratedPrivacyAddress: generateIntegratedPrivacyAddress,
   genRanHex: genRanHex,
   generateRandom32Bytes: generateRandom32Bytes,
+  randomInt: randomInt,
   createCommitment: createCommitment,
   numToVarInt: numToVarInt,
   bytesToWords: bytesToWords,
@@ -487,6 +540,7 @@ module.exports = {
   computeYFromX: computeYFromX,
   toPubkeyFormat: toPubkeyFormat,
   toCommitmentFormat: toCommitmentFormat,
+  parseAmount: parseAmount,
   toPRCY: toPRCY,
   balanceInPRCY: balanceInPRCY,
   isSpecialCoin: isSpecialCoin,
@@ -495,6 +549,7 @@ module.exports = {
   computePrivateKey: computePrivateKey,
   computeHashPoint: computeHashPoint,
   decodeAmountAndMask: decodeAmountAndMask,
+  amountMatchesCommitment: amountMatchesCommitment,
   encodeValues: encodeValues,
   decodeValues: decodeValues,
   computePrivateKeyFromTxPub:computePrivateKeyFromTxPub,

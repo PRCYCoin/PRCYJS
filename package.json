@@ -1,6 +1,6 @@
 {
   "name": "prcyjs",
-  "version": "1.0.11",
+  "version": "1.1.0",
   "description": "JavaScript library for the creation, scanning and sending of PRCY privacy coins",
   "main": "index.js",
   "repository": "github:PRCYCoin/PRCYJS",
@@ -24,8 +24,10 @@
     "create-hash": "^1.2.0",
     "crypto-binary": "git+http://git@github.com/j4ys0n/crypto-binary#4eea60398a49dfc03a73adaea117dddd843ac2ad",
     "crypto-browserify": "^3.12.0",
+    "elliptic": "^6.5.7",
     "js-sha3": "^0.8.0",
-    "postman-request": "^2.88.1-postman.32",
+    "postman-request": "2.88.1-postman.34",
+    "safe-buffer": "^5.2.1",
     "secp256k1": "^5.0.0"
   },
   "devDependencies": {
