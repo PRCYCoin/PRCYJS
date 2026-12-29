@@ -104,6 +104,12 @@ function SelectAll(allUnspents) {
   return SimpleCoinSelect.groupAllCoins(amountsOf(allUnspents), 32);
 }
 
+// The coins that can be joined, in groups that one transaction each can spend: see
+// SimpleCoinSelect.groupCoinsToJoin.
+function SelectToJoin(allUnspents) {
+  return SimpleCoinSelect.groupCoinsToJoin(amountsOf(allUnspents), 32);
+}
+
 function amountsOf(allUnspents) {
   var coinMap = {};
   for (const ki of Object.keys(allUnspents)) {
@@ -259,5 +265,6 @@ module.exports = {
     CreateSweepTransaction,
     SelectForPayment,
     SelectAll,
+    SelectToJoin,
     GetDecoys
 }

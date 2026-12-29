@@ -422,6 +422,25 @@ Wallet.prototype.estimateSendAll = function () {
   };
 };
 
+// What consolidate would do now: { coins, payments, coinsAfter, total, fee }, with total (what
+// the joined coins are worth) and fee (the highest it can be) in PRCY. coins is how many are
+// joined, coinsAfter how many spendable coins the wallet then has, those left alone included.
+// payments is 0 when there is nothing to join.
+Wallet.prototype.estimateConsolidate = function () {
+  var spendable = this.spendableOutputs();
+  var plan = { coins: 0, payments: 0, coinsAfter: 0, total: 0, fee: 0 };
+  for (const group of prcyindex.SelectToJoin(spendable).groups) {
+    plan.coins += group.selectedCoins.length;
+    plan.payments++;
+    plan.total += group.selectedValueSum;
+    plan.fee += group.fee;
+  }
+  plan.coinsAfter = Object.keys(spendable).length - plan.coins + plan.payments;
+  plan.total /= constants.COIN;
+  plan.fee /= constants.COIN;
+  return plan;
+};
+
 const BAD_ADDRESS = "the address is not a valid PRCY address: check it for typing errors";
 
 function isAddress(destination) {
@@ -507,7 +526,7 @@ Wallet.prototype.sendTo = function (destination, amount, cb) {
       console.log("Error: " + reason);
     }
   };
-  if (this.sendingAll) return fail(ALREADY_SENDING);
+  if (this.sendingAll) return fail(alreadyRunning(this));
   if (this.sendingOne) return fail(PAYMENT_UNDER_WAY);
   // One payment at a time: its coins count as spent only once it is sent, so a second one
   // could take the same coins. The node accepts both, and only one of them is ever mined.
@@ -524,7 +543,12 @@ Wallet.prototype.sendTo = function (destination, amount, cb) {
 };
 
 const ALREADY_SENDING = "your whole balance is being sent right now. Wait until that is done";
+const ALREADY_JOINING = "your coins are being consolidated right now. Wait until that is done";
 const PAYMENT_UNDER_WAY = "another payment is being made right now. Wait until that is done";
+
+function alreadyRunning(wl) {
+  return wl.sendingAll.consolidating ? ALREADY_JOINING : ALREADY_SENDING;
+}
 
 // Send a finished payment of `units` to the network, and note it in the wallet: cb as sendTo's.
 function broadcastPayment(wl, destination, units, tx, changeAmount, outgoingKeyImages, fee, cb) {
@@ -585,7 +609,22 @@ function broadcastPayment(wl, destination, units, tx, changeAmount, outgoingKeyI
 // is a `reason`, and stopped: true or unknown: true (see sendTo) where that applies. What
 // wasn't sent is still in the wallet, and sendAll can be called again.
 Wallet.prototype.sendAll = function (destination, cb, onProgress) {
-  var wl = this;
+  payInGroups(this, destination, false, cb, onProgress);
+};
+
+// Join the wallet's coins into fewer, larger ones, as the desktop wallet does: up to
+// constants.MAX_TX_INPUTS coins become one, sent to the wallet's own address. A payment can't
+// spend more coins than that, so a wallet with thousands of small ones could only send part of
+// its balance at once. The joined coins can be spent again once they are confirmed; with more
+// than MAX_TX_INPUTS of them it can then be done again. See estimateConsolidate for what is
+// joined; onProgress, sendAllProgress(), stopSendAll() and cb(result) are as for sendAll.
+Wallet.prototype.consolidate = function (cb, onProgress) {
+  payInGroups(this, this.address, true, cb, onProgress);
+};
+
+// What both have in common: one payment for each group of coins, one after the other.
+function payInGroups(wl, destination, consolidating, cb, onProgress) {
+  var select = consolidating ? prcyindex.SelectToJoin : prcyindex.SelectAll;
   var groups = [], txids = [], amount = 0, fee = 0;
   var sofar = function (more) {
     return Object.assign({ amount: amount / constants.COIN, fee: fee / constants.COIN }, more);
@@ -593,13 +632,13 @@ Wallet.prototype.sendAll = function (destination, cb, onProgress) {
   var refuse = function (reason) {
     cb(sofar({ success: false, reason: reason, txids: txids, payments: groups.length }));
   };
-  if (this.sendingAll) return refuse(ALREADY_SENDING);
-  if (this.sendingOne) return refuse(PAYMENT_UNDER_WAY);
+  if (wl.sendingAll) return refuse(alreadyRunning(wl));
+  if (wl.sendingOne) return refuse(PAYMENT_UNDER_WAY);
   if (!isAddress(destination)) return refuse(BAD_ADDRESS);
-  groups = prcyindex.SelectAll(this.spendableOutputs()).groups;
-  if (!groups.length) return refuse("there are no spendable coins to send");
+  groups = select(wl.spendableOutputs()).groups;
+  if (!groups.length) return refuse(consolidating ? "there are no coins to join" : "there are no spendable coins to send");
 
-  var run = this.sendingAll = { progress: sofar({ done: 0, total: groups.length }), stop: false };
+  var run = wl.sendingAll = { progress: sofar({ done: 0, total: groups.length }), stop: false, consolidating: consolidating };
   var end = function (result) {
     if (wl.sendingAll !== run) return;
     wl.sendingAll = null;
@@ -633,7 +672,7 @@ Wallet.prototype.sendAll = function (destination, cb, onProgress) {
     for (const ki of groups[i].selectedCoins) {
       if (spendable[ki]) coins[ki] = spendable[ki];
     }
-    if (!prcyindex.SelectAll(coins).groups.length) return next(i + 1);
+    if (!select(coins).groups.length) return next(i + 1);
     if (run.stop) return end({ success: false, stopped: true, reason: "stopped" });
     run.progress = sofar({ done: i, total: groups.length });
     try {
@@ -651,15 +690,16 @@ Wallet.prototype.sendAll = function (destination, cb, onProgress) {
     }, 50);
   };
   next(0);
-};
+}
 
-// While sendAll runs: { done, total, amount, fee, stopping }, else null. Doesn't log.
+// While sendAll or consolidate runs: { done, total, amount, fee, stopping }, else null; with
+// consolidating: true for consolidate. Doesn't log.
 Wallet.prototype.sendAllProgress = function () {
   var run = this.sendingAll;
-  return run ? Object.assign({ stopping: run.stop }, run.progress) : null;
+  return run ? Object.assign({ stopping: run.stop }, run.consolidating ? { consolidating: true } : null, run.progress) : null;
 };
 
-// Ends a running sendAll after the payment it is working on.
+// Ends a running sendAll or consolidate after the payment it is working on.
 Wallet.prototype.stopSendAll = function () {
   if (this.sendingAll) this.sendingAll.stop = true;
 };
