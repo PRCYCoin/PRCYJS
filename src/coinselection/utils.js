@@ -14,7 +14,8 @@ function ComputeTxSize(numIn, numOut, ringSize)
 function ComputeFee(numIn, numOut, ringSize)
 {
     var txSize = ComputeTxSize(numIn, numOut, ringSize);
-    var nFeeNeeded = (txSize/1000000) * 10000000;
+    // whole units, rounded up: a fraction made a transaction whose sums didn't match
+    var nFeeNeeded = Math.ceil(txSize * 10);
     if (nFeeNeeded >= constants.COIN) nFeeNeeded = constants.COIN;
     return nFeeNeeded;
 }

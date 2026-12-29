@@ -5,103 +5,108 @@ const constants = require('../prcylib/constants');
 // Debug variables
 var enableDebug = config.ENABLE_DEBUG;
 
+// Chooses the coins that pay sendAmount and the fee. All amounts are whole numbers of the
+// smallest unit. Returns { selectedCoins, selectedValueSum, fee }, or
+//   { error: "insufficient" }                    not enough coins, with the fee
+//   { error: "too many inputs", maximum }        enough, but in more coins than one
+//                                                transaction can spend; maximum: the most
+//                                                that can be sent in one
+// The choice, as before: a coin that fits exactly; else the coins smaller than what is
+// needed, the largest first; else the smallest coin that covers it alone.
 const selectCoins = function (coinMap, sendAmount, ringSize, numOut) {
-    var vValue = [];    
-    var nTotalLower = 0;
-    var feeNeeded = 0;
-    var setCoinsRet = [];
-    var coinLowestLarger = null
-    var nValueRet = 0;
-    var LockCollateral = config.LOCK_COLLATERAL;
+    const LockCollateral = config.LOCK_COLLATERAL;
+    const max = constants.MAX_TX_INPUTS;
+    const feeFor = (numIn) => utils.ComputeFee(numIn, numOut, ringSize);
     if (enableDebug == true) {
-        if (config.LOCK_COLLATERAL == true) {
-            console.log("LOCK_COLLATERAL: " + config.LOCK_COLLATERAL + ": Masternode Collateral will not be spent");
-        } else {
-            console.log("LOCK_COLLATERAL: " + config.LOCK_COLLATERAL + ": Masternode Collateral will be spent");
-        }
+        console.log("LOCK_COLLATERAL: " + LockCollateral + ": Masternode Collateral will " + (LockCollateral ? "not " : "") + "be spent");
     }
+    const targetForOne = sendAmount + feeFor(1);
+    const smaller = [];
+    let covering = null;
+    let largest = null;
+    let count = 0;
     for (const ki of Object.keys(coinMap)) {
-        var n = coinMap[ki];
-        if (n == 0 || (n == constants.COLLATERAL && LockCollateral)) continue;
-
-        feeNeeded = utils.ComputeFee(vValue.length + 1, numOut, ringSize);
-        var feeForOneInput = utils.ComputeFee(1, numOut, ringSize);
-
-        if (n === sendAmount + feeForOneInput) {
-            // clear all previous findings
-            setCoinsRet = [];
-            setCoinsRet.push(ki);
-            nValueRet = n;
-            feeNeeded = feeForOneInput;
-            return {selectedCoins: setCoinsRet, selectedValueSum: nValueRet, fee: feeNeeded};
-        } else if (n < sendAmount + feeNeeded) {
-            vValue.push({ki: ki, amount: n});
-            nTotalLower += n;
-        } else if (n >= sendAmount + feeForOneInput && (!coinLowestLarger || n < coinLowestLarger.amount)) {
-            coinLowestLarger = {ki: ki, amount: n};
-        } 
+        const amount = coinMap[ki];
+        if (!(amount > 0) || (amount == constants.COLLATERAL && LockCollateral)) continue;
+        count++;
+        if (amount === targetForOne) {
+            return {selectedCoins: [ki], selectedValueSum: amount, fee: feeFor(1)};
+        }
+        if (!largest || amount > largest.amount) largest = {ki: ki, amount: amount};
+        if (amount < targetForOne) smaller.push({ki: ki, amount: amount});
+        else if (!covering || amount < covering.amount) covering = {ki: ki, amount: amount};
     }
+    smaller.sort((c1, c2) => c2.amount - c1.amount);
 
-    if (Object.keys(vValue).length <= constants.MAX_TX_INPUTS) {
-        if (nTotalLower == sendAmount + feeNeeded) {
-            for (const v of vValue) {
-                setCoinsRet.push(v.ki);
-                nValueRet +=v.amount;
-            }
-            return {selectedCoins: setCoinsRet, selectedValueSum: nValueRet, fee: feeNeeded};
+    // The fee grows with every coin added, so it is worked out for the number chosen. (It
+    // was worked out for all of the wallet's small coins, also when one large coin paid:
+    // up to 1 PRCY. And 50 coins could be chosen that didn't cover the amount, or that no
+    // transaction can be signed for.)
+    const chosen = [];
+    let sum = 0;
+    for (const coin of smaller.slice(0, max)) {
+        chosen.push(coin.ki);
+        sum += coin.amount;
+        if (sum >= sendAmount + feeFor(chosen.length)) {
+            return {selectedCoins: chosen, selectedValueSum: sum, fee: feeFor(chosen.length)};
         }
     }
-    if (nTotalLower < sendAmount + feeNeeded) {
-        if (!coinLowestLarger) // there is no input larger than nTargetValue
-        {
-            return false;
-        }
-        setCoinsRet.push(coinLowestLarger.ki);
-        nValueRet += coinLowestLarger.amount;
-        return {selectedCoins: setCoinsRet, selectedValueSum: nValueRet, fee: feeNeeded};
-    } 
-    
-    // total lower > sendAmount + feeNeeded => two cases:
-    // 1. If sum of 50 highest lower coins > sendAmount + feeNeeded => heuristics
-    // 2. otherwise, take the coin lowest larger if any
-    vValue.sort(function(c1, c2) {
-        return c1.amount - c2.amount;
-    });
-    
-    var sumOf50LargestLowers = vValue.reduce(function(total, currentValue, currentIndex) {
-        return currentIndex + constants.MAX_TX_INPUTS >= vValue.length
-            ? total + currentValue.amount
-            : total;
-    }, 0);
-    var maxFee = utils.ComputeFee(50, numOut, ringSize);
+    if (covering) {
+        return {selectedCoins: [covering.ki], selectedValueSum: covering.amount, fee: feeFor(1)};
+    }
+    const total = smaller.reduce((all, coin) => all + coin.amount, 0);
+    if (smaller.length > max && total >= sendAmount + feeFor(max)) {
+        return {error: "too many inputs", maximum: Math.max(0, sum - feeFor(max)), coins: count};
+    }
+    return {error: "insufficient"};
+}
 
-    if (sumOf50LargestLowers < sendAmount + maxFee) {
-        if (!coinLowestLarger) // there is no input larger than nTargetValue
-        {
-            return false;
+// Every coin, to empty a wallet: { groups, dust }. A group is what one transaction spends, with
+// a single output and no change: { selectedCoins, selectedValueSum, fee }. The largest coins go
+// first. dust: { coins, amount } of the coins that cost more to spend than they are worth.
+// keepCollateral: leave a masternode's collateral alone (default: as LOCK_COLLATERAL says).
+const groupAllCoins = function (coinMap, ringSize, keepCollateral = config.LOCK_COLLATERAL) {
+    const feeFor = (numIn) => utils.ComputeFee(numIn, 1, ringSize);
+    const dust = {coins: 0, amount: 0};
+    const coins = [];
+    for (const ki of Object.keys(coinMap)) {
+        const amount = coinMap[ki];
+        if (!(amount > 0) || (amount == constants.COLLATERAL && keepCollateral)) continue;
+        coins.push({ki: ki, amount: amount});
+    }
+    coins.sort((c1, c2) => c2.amount - c1.amount);
+    const groups = [];
+    let group = null;
+    for (const coin of coins) {
+        const full = !group || group.selectedCoins.length >= constants.MAX_TX_INPUTS;
+        // what this coin adds to the fee: that of a transaction of its own, or of one more input
+        const cost = full ? feeFor(1) : feeFor(group.selectedCoins.length + 1) - group.fee;
+        if (coin.amount <= cost) {
+            dust.coins++;
+            dust.amount += coin.amount;
+            continue;
         }
-        setCoinsRet.push(coinLowestLarger.ki);
-        nValueRet += coinLowestLarger.amount;
-        return {selectedCoins: setCoinsRet, selectedValueSum: nValueRet, fee: feeNeeded};
-    } 
-   
-    nValueRet = 0;
-    var min = vValue.length >= constants.MAX_TX_INPUTS? vValue.length - constants.MAX_TX_INPUTS: 0;
-    for (var i = vValue.length - 1; i >= min; i--) {
-        nValueRet += vValue[i].amount;
-        setCoinsRet.push(vValue[i].ki);
-        feeNeeded = utils.ComputeFee(setCoinsRet.length, 2, ringSize);
-        if (nValueRet >= feeNeeded + sendAmount) break;
+        if (full) {
+            group = {selectedCoins: [], selectedValueSum: 0, fee: 0};
+            groups.push(group);
+        }
+        group.selectedCoins.push(coin.ki);
+        group.selectedValueSum += coin.amount;
+        group.fee = feeFor(group.selectedCoins.length);
     }
-    if (enableDebug == true) {
-        console.log("Selecting coins");
-        console.log("selectedCoins (Key Images): " + setCoinsRet);
-        console.log("selectedValueSum: " + nValueRet / constants.COIN);
-        console.log("fee: " + feeNeeded / constants.COIN);
-    }
-    return {selectedCoins: setCoinsRet, selectedValueSum: nValueRet, fee: feeNeeded};
+    return {groups: groups, dust: dust};
+}
+
+// The coins to join into fewer ones: { groups, dust } as above. A masternode's collateral is
+// never touched, whatever LOCK_COLLATERAL says. A coin that would be alone in its transaction
+// is left as it is: sending it would cost a fee and join nothing.
+const groupCoinsToJoin = function (coinMap, ringSize) {
+    const plan = groupAllCoins(coinMap, ringSize, true);
+    return {groups: plan.groups.filter((group) => group.selectedCoins.length > 1), dust: plan.dust};
 }
 
 module.exports = {
-    selectCoins
+    selectCoins,
+    groupAllCoins,
+    groupCoinsToJoin
 };
