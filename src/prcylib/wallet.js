@@ -1,4 +1,5 @@
 const bip39 = require("bip39");
+const cryptoBrowserify = require("crypto-browserify");
 const hdkey = require("../hdkey");
 const bs58check = require("bs58check");
 const secp256k1 = require("secp256k1");
@@ -222,9 +223,28 @@ Wallet.prototype.generateMnemonic = function generateMnemonic() {
   return mnemonics;
 }
 
+// The BIP39 seed of the words and the optional passphrase, made exactly as the desktop
+// wallet makes it (CMnemonic::ToSeed): PBKDF2-HMAC-SHA512, 2,048 rounds, salt
+// "mnemonic" + passphrase. The passphrase is used as typed. bip39 would NFKD-normalise
+// it first, which the desktop doesn't: a passphrase with accented letters would then
+// open a different wallet here than there. Without a passphrase this is exactly
+// bip39.mnemonicToSeedSync(mnemonics), as before.
+function mnemonicToSeed(mnemonics, passphrase) {
+  if (!passphrase) {
+    return bip39.mnemonicToSeedSync(mnemonics);
+  }
+  return cryptoBrowserify.pbkdf2Sync(
+    Buffer.from(mnemonics.normalize("NFKD"), "utf8"),
+    Buffer.from("mnemonic" + passphrase, "utf8"),
+    2048,
+    64,
+    "sha512"
+  );
+}
+
 // Generate Extended View Key from Mnemonics and master seed (prcycoin or Bitcoin)
-function generateViewExtendedKey(mnemonics, masterseed) {
-  var seed = bip39.mnemonicToSeedSync(mnemonics);
+function generateViewExtendedKey(mnemonics, masterseed, passphrase) {
+  var seed = mnemonicToSeed(mnemonics, passphrase);
   var hd = hdkey.fromMasterSeed(seed);
   hd.setMasterSeed(masterseed);
   hd = hdkey.fromMasterSeed(seed);
@@ -233,8 +253,8 @@ function generateViewExtendedKey(mnemonics, masterseed) {
 }
 
 // Generate Extended Spend Key from Mnemonics and master seed (prcycoin or Bitcoin)
-function generateSpendExtendedKey(mnemonics, masterseed) {
-  var seed = bip39.mnemonicToSeedSync(mnemonics);
+function generateSpendExtendedKey(mnemonics, masterseed, passphrase) {
+  var seed = mnemonicToSeed(mnemonics, passphrase);
   var hd = hdkey.fromMasterSeed(seed);
   hd.setMasterSeed(masterseed);
   hd = hdkey.fromMasterSeed(seed);
@@ -285,6 +305,9 @@ function Wallet(input, apiServer, network, masterseed) {
   if (!bip39.validateMnemonic(mnemonics)) {
     throw "Invalid mnemonics";
   }
+  // The optional BIP39 passphrase (the desktop wallet's -mnemonicpassphrase), used as
+  // typed: not trimmed, case and spaces count. A different one opens a different wallet.
+  var passphrase = typeof input.passphrase === "string" ? input.passphrase : "";
 
   var net = network ? network : config.PRCYCHAIN;
   seed = masterseed ? masterseed : constants.SEED;
@@ -301,8 +324,8 @@ function Wallet(input, apiServer, network, masterseed) {
     this.setViewPath("m/44'/" + coinType + "'/0'/0/0");
     this.setSpendPath("m/44'/" + coinType + "'/0'/0/0");
     // Generate private view and spend key
-    this.extendedViewKey = generateViewExtendedKey(mnemonics, seed);
-    this.extendedSpendKey = generateSpendExtendedKey(mnemonics, seed);
+    this.extendedViewKey = generateViewExtendedKey(mnemonics, seed, passphrase);
+    this.extendedSpendKey = generateSpendExtendedKey(mnemonics, seed, passphrase);
     if (secp256k1.privateKeyVerify(this.extendedSpendKey.privateKey)) {
       this.spendPubKey = secp256k1.publicKeyCreate(this.extendedSpendKey.privateKey);
     }
@@ -322,8 +345,8 @@ function Wallet(input, apiServer, network, masterseed) {
     this.setViewPath("m/44'/" + coinType + "'/0'/0/0");
     this.setSpendPath("m/44'/" + coinType + "'/1'/0/0");
     // Generate private view and spend key
-    this.extendedViewKey = generateViewExtendedKey(mnemonics, seed);
-    this.extendedSpendKey = generateSpendExtendedKey(mnemonics, seed);
+    this.extendedViewKey = generateViewExtendedKey(mnemonics, seed, passphrase);
+    this.extendedSpendKey = generateSpendExtendedKey(mnemonics, seed, passphrase);
     this.viewKey = toBTCSecret(this.extendedViewKey.privateKey);
     this.spendKey = toBTCSecret(this.extendedSpendKey.privateKey);
     this.pubSpend = Buffer.from(this.extendedSpendKey.publicKey)
@@ -1080,5 +1103,9 @@ Wallet.prototype.generateIntegratedPrivacyAddress = function (paymentID) {
     paymentID
   );
 };
+
+// For the page: this prcyjs uses input.passphrase. An older one ignores it, and would
+// open a different wallet than the one asked for, without an error.
+Wallet.passphraseSupported = true;
 
 module.exports = Wallet;
