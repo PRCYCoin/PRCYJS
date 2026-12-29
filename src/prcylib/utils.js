@@ -290,6 +290,21 @@ function validateArrayType(input, errorMessage, allowEmpty) {
   }
 }
 
+// An amount in PRCY, as typed ("1.15") or as a number, in the smallest unit (115000000), a
+// whole number. Throws an Error with the reason. Not 100000000 * 1.15: that is
+// 114999999.99999999, and a transaction made with it doesn't add up, so the node refused it.
+function parseAmount(amount) {
+  var text = typeof amount === "number" ? (/e/i.test(String(amount)) ? amount.toFixed(8) : String(amount)) : String(amount == null ? "" : amount).trim();
+  var parts = /^([0-9]*)(?:\.([0-9]*))?$/.exec(text);
+  if (!parts || !(parts[1] || parts[2])) throw new Error("the amount is not a number");
+  var fraction = (parts[2] || "").replace(/0+$/, "");
+  if (fraction.length > 8) throw new Error("an amount can have 8 decimals at most");
+  var units = Number(parts[1] || "0") * 100000000 + Number(fraction.padEnd(8, "0"));
+  if (!Number.isSafeInteger(units)) throw new Error("the amount is too large");
+  if (units === 0) throw new Error("the amount is zero");
+  return units;
+}
+
 function toPRCY(amount) {
   return amount / 100000000;
 }
@@ -510,6 +525,7 @@ module.exports = {
   computeYFromX: computeYFromX,
   toPubkeyFormat: toPubkeyFormat,
   toCommitmentFormat: toCommitmentFormat,
+  parseAmount: parseAmount,
   toPRCY: toPRCY,
   balanceInPRCY: balanceInPRCY,
   isSpecialCoin: isSpecialCoin,

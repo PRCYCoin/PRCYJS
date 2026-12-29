@@ -1,43 +1,33 @@
-const config = require("./config");
 const bpin = require("./bpinput");
-const request = require("postman-request");
+const http = require("./http");
 
-// Generate BulletProof by providing blinds and outAmounts in serialized hex following the BPInput structure in prcylib/bpinput.js
-function CreateRangeBulletProof(apiServer, blinds, outAmounts, cb) {
-  if (blinds.length != outAmounts.length || !blinds || blinds.length <= 0) {
-    throw "invalid blind and amounts";
+// Get the range proof for the outputs' blinds (hex) and amounts from the server, following
+// the BPInput structure in prcylib/bpinput.js: cb(proof in hex), or onError(reason).
+// They go in the request's body. They were in its address, which web servers and proxies
+// write to their logs: that showed every payment's amounts. Needs a server with
+// prcy-scanner-wallet-support.patch.
+function CreateRangeBulletProof(apiServer, blinds, outAmounts, cb, onError) {
+  if (!blinds || blinds.length != outAmounts.length || blinds.length <= 0) {
+    throw new Error("invalid blind and amounts");
   }
   if ("string" != typeof blinds[0]) {
-    throw "blinds must be in hex format";
+    throw new Error("blinds must be in hex format");
   }
-  var blindCombined = "";
-  for (const blind of blinds) {
-    blindCombined = blindCombined + blind;
-  }
-  blindCombined = Buffer.from(blindCombined, "hex");
   var bpinput = new bpin.BPInput({
-    blinds: blindCombined,
+    blinds: Buffer.from(blinds.join(""), "hex"),
     amounts: outAmounts,
   });
-  var bpinputSerializedHex = Buffer.from(bpinput.serialize()).toString("hex");
-  var options = {
-    url: `${apiServer}/api/bulletproofs/${bpinputSerializedHex}`,
-    headers: {
-      "Access-Control-Allow-Origin": "*",
-      "Content-Type": "application/json",
-    },
-  };
-  request(options, function(error, response, body) {
-    if (!error && response.statusCode == 200) {
-      var parsed = JSON.parse(body);
-      cb(parsed.bp);
-    } else {
-      if (response) {
-        console.log('bulletproofs error: ', response.statusCode);
-      } else {
-        console.log('bulletproofs error: no response');
-      }
+  http.requestJson({
+    url: `${apiServer}/api/bulletproofs`,
+    method: "POST",
+    body: JSON.stringify({ bp: Buffer.from(bpinput.serialize()).toString("hex") }),
+  }, function (parsed) {
+    if (!parsed || typeof parsed.bp !== "string" || !/^([0-9a-fA-F]{2})+$/.test(parsed.bp)) {
+      return onError("the server's range proof is not valid");
     }
+    cb(parsed.bp);
+  }, function (failure) {
+    onError("the server could not make the range proof (" + failure + ")");
   });
 }
 

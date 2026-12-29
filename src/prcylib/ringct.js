@@ -257,19 +257,13 @@ function CreateRingCTTransaction(ins, outs, decoysDetails, privateKeys, ringSize
   }
 
   // create vin
+  // The coins being spent are not used as each other's decoys. (This compared a decoy's n
+  // where it isn't, and noted the decoy instead of its place in the list: it never did.)
   var excludesForAll = {};
-  for (i = 0; i < ins.length; i++) {
-    var existing = decoysDetails.find(
-      (d) =>
-        Buffer.from(d.txid, "hex")
-          .reverse()
-          .toString("hex") == Buffer.from(ins[i].hash).toString("hex") &&
-        d.n == ins[i].n
-    );
-    if (existing) {
-      excludesForAll[existing] = true;
-    }
-  }
+  var spending = new Set(ins.map((e) => Buffer.from(e.hash).reverse().toString("hex") + "-" + parseInt(e.n, 10)));
+  decoysDetails.forEach(function (d, at) {
+    if (spending.has(String(d.txid).toLowerCase() + "-" + parseInt(d.utxo.n, 10))) excludesForAll[at] = true;
+  });
 
   // note this ringSize is one bigger than ringSize in cpp
   var secretIndex = utils.randomInt(ringSize);
@@ -426,6 +420,7 @@ function CreateRingCTTransaction(ins, outs, decoysDetails, privateKeys, ringSize
   var ringCTSignatureHash = tx.computeTxHashForRingCT();
 
   var ringct = CreateMSLAG(ringCTSignatureHash, rings, secretIndex, secretKeys);
+  if (!ringct) return "the transaction could not be signed";
   tx.txFeeKeyImage = [...ringct.keyImages[ringct.keyImages.length - 1]];
   tx.c = ringct.c;
   tx.S = ringct.S;

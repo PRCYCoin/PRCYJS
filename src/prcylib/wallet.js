@@ -378,50 +378,84 @@ function Wallet(input, apiServer, network, masterseed) {
   this.getSpendPath();
 }
 
-// Create a Raw Transaction to a destination Stealth Address for n amount
-Wallet.prototype.createRawTransaction = function (destination, amount, cb) {
+// The outputs that can be spent now, by key image.
+Wallet.prototype.spendableOutputs = function () {
+  var spendable = {};
+  for (const ki of Object.keys(this.unspentKeyImages)) {
+    var detail = this.utxoDetails[ki];
+    var immature = isSpecialCoin(detail.txtype) && detail.blockheight + constants.CONFIRMATIONS > this.currentBlockHeight;
+    if (!immature && !detail.isOutgoing) spendable[ki] = detail;
+  }
+  return spendable;
+};
+
+// What a payment of `amount` PRCY would cost: { fee, inputs } with the highest fee it can
+// have, in PRCY, or { error }.
+Wallet.prototype.estimatePayment = function (amount) {
+  try {
+    var selection = prcyindex.SelectForPayment(this.spendableOutputs(), utils.parseAmount(amount));
+    if (selection.error == "too many inputs") return { error: selection.error, maximum: selection.maximum / constants.COIN };
+    if (selection.error) return { error: selection.error };
+    return { fee: selection.fee / constants.COIN, inputs: selection.selectedCoins.length };
+  } catch (e) {
+    return { error: (e && e.message) || String(e) };
+  }
+};
+
+// Create a Raw Transaction to a destination Stealth Address for n amount in PRCY:
+// cb(tx, changeAmount, outgoingKeyImages, fee). onError(reason) on any failure; without it,
+// what is wrong with the input is thrown, and a later failure is only logged.
+Wallet.prototype.createRawTransaction = function (destination, amount, cb, onError) {
+  var refuse = function (reason) {
+    if (!onError) throw new Error(reason);
+    onError(reason);
+  };
+  var units;
+  try {
+    units = utils.parseAmount(amount);
+  } catch (e) {
+    return refuse(e.message);
+  }
+  var decoded = false;
+  try {
+    decoded = utils.decodePrivacyAddress(String(destination));
+  } catch (e) {
+    // a character that isn't base58
+  }
+  if (!decoded) return refuse("the address is not a valid PRCY address: check it for typing errors");
   // Check for Spendable amount with a bit of padding for fees
-  if (this.spendable <= parseInt((parseFloat(amount) + 0.1) * constants.COIN)) {
-    throw "Insufficient funds! Please include 0.1 PRCY for fee.";
+  if (!(this.spendable > units + 0.1 * constants.COIN)) {
+    return refuse("Insufficient funds! Please include 0.1 PRCY for fee.");
   }
 
-  var allUnspentUTXOs = {};
-  for (const ki of Object.keys(this.unspentKeyImages)) {
-    if (
-      !(
-        isSpecialCoin(this.utxoDetails[ki].txtype) &&
-        this.utxoDetails[ki].blockheight + constants.CONFIRMATIONS >
-        this.currentBlockHeight
-      )
-    ) {
-      if (!this.utxoDetails[ki].isOutgoing) {
-        allUnspentUTXOs[ki] = this.utxoDetails[ki];
-        allUnspentUTXOs[ki].oneTimePk = utils.computePrivateKeyFromTxPub(
-          this.viewPrivKey,
-          this.extendedSpendKey.privateKey,
-          allUnspentUTXOs[ki].utxo.txpubkey
-        );
-      }
+  var allUnspentUTXOs = this.spendableOutputs();
+  try {
+    for (const ki of Object.keys(allUnspentUTXOs)) {
+      allUnspentUTXOs[ki].oneTimePk = utils.computePrivateKeyFromTxPub(
+        this.viewPrivKey,
+        this.extendedSpendKey.privateKey,
+        allUnspentUTXOs[ki].utxo.txpubkey
+      );
     }
+  } catch (e) {
+    return refuse((e && e.message) || String(e));
   }
   prcyindex.CreateFullTransaction(
     this.apiServer,
     allUnspentUTXOs,
     destination,
-    constants.COIN * amount,
+    units,
     this.address,
-    function (tx, changeAmount, outgoingKeyImages) {
-      // Broadcasting tx
-      cb(tx, changeAmount, outgoingKeyImages);
-    }
+    cb,
+    onError
   );
 };
 
-// Broadcast the created transaction to the network
+// Broadcast the created transaction (or its hex) to the network
 Wallet.prototype.broadcastTransaction = function (tx, cb) {
   prcyindex.SendRawTransaction(
     apiTXServer,
-    Buffer.from(tx.serialize()).toString("hex"),
+    typeof tx === "string" ? tx : Buffer.from(tx.serialize()).toString("hex"),
     function (ret) {
       cb(ret);
       if (enableDebug == true) {
@@ -431,16 +465,32 @@ Wallet.prototype.broadcastTransaction = function (tx, cb) {
   );
 };
 
-// Send n amount to destination Stealth Address
+// Send n amount to destination Stealth Address: cb({ success: true, txid, fee }) with the fee
+// paid, in PRCY, or cb({ success: false, reason }), always one of them. (Most failures never
+// called back, and the page waited for ever: a mistyped address, a server error, no usable
+// coins.)
 Wallet.prototype.sendTo = function (destination, amount, cb) {
   var wl = this;
   var isSelfPayment = destination == this.address;
+  var fail = function (reason) {
+    cb({ success: false, reason: reason });
+    if (enableDebug == true) {
+      console.log("Error: " + reason);
+    }
+  };
   this.createRawTransaction(destination, amount, function (
     tx,
     changeAmount,
-    outgoingKeyImages
+    outgoingKeyImages,
+    fee
   ) {
-    wl.broadcastTransaction(tx, function (ret) {
+    var hex;
+    try {
+      hex = Buffer.from(tx.serialize()).toString("hex");
+    } catch (e) {
+      return fail((e && e.message) || String(e));
+    }
+    wl.broadcastTransaction(hex, function (ret) {
       if (ret.result) {
         // Update pending balance
         var pendingState = {};
@@ -453,25 +503,22 @@ Wallet.prototype.sendTo = function (destination, amount, cb) {
 
         var historyItem = {
           type: isSelfPayment ? "Self Payment" : "Sent",
-          amount: constants.COIN * amount,
+          amount: utils.parseAmount(amount),
           timestamp: Math.floor(Date.now() / 1000),
           txid: Buffer.from(tx.getTxId()).reverse().toString("hex"),
           confirmed: false,
         };
         wl.transactionHistory[historyItem.txid] = historyItem;
-        cb({ success: true, txid: historyItem.txid });
+        cb({ success: true, txid: historyItem.txid, fee: fee / constants.COIN });
         if (enableDebug == true) {
           console.log("TXID: " + historyItem.txid);
           console.log("Explorer Link: https://explorer.prcycoin.com/tx/" + historyItem.txid);
         }
       } else {
-        cb({ success: false, reason: ret.reason });
-        if (enableDebug == true) {
-          console.log("Error: " + ret.reason);
-        }
+        fail(ret.reason || "the node refused the transaction");
       }
     });
-  });
+  }, fail);
 };
 
 // Update the pending balance state

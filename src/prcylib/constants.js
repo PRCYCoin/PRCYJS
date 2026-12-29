@@ -12,8 +12,9 @@ const getH = function() {
 const GET = {
     getG: getG,
     getH: getH,
-    // Max number of inputs for a transaction
-    MAX_TX_INPUTS: 50,
+    // Max number of inputs for a transaction: the signature has one ring per input and one
+    // more, and must have fewer than 50 (ringct.js MAX_NUM_RING)
+    MAX_TX_INPUTS: 48,
     COIN: 100000000,
     BASE_FEE: 1000000,
     TX_FEE: 0.00026110,
