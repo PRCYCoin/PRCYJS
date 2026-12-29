@@ -28,7 +28,10 @@ var coinType = "0";
 var viewPath = "m/44'/" + coinType + "'/0'/0/0";
 var spendPath = "m/44'/" + coinType + "'/0'/0/0";
 var apiTXServer = config.PRCY_TX_SERVER;
-var filterspents = false;
+// Ask the server to leave out outputs this wallet reported spent (see
+// reportSpentOutputs). It does so only for wallets with many outputs (1,000 by
+// default); an older server ignores it.
+var filterspents = true;
 var currentStatus = "Idle";
 var currentStatusVal = 1;
 // Current mnemonics for the current session
@@ -500,25 +503,16 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
       this.server_encryption_key = JSON.parse(response.body);
     }
 
-    var encrypted = utils.encryptKeys(
-      Buffer.from(this.server_encryption_key, 'hex').reverse(),
-      this.viewPrivKey,
-      this.spendPubKey,
-    );
+    var keys = this.encryptedKeys();
   } catch (e) {
     this.server_encryption_key = null;
     retryScan(this, cb, (e && e.message) || String(e));
     return;
   }
-  var bodyObj = {
-    method: "scan",
-    encrypted: true,
-    encryptedviewkey: Buffer.from(encrypted.encryptedViewKey).toString('hex'),
-    encryptedspendpub: Buffer.from(encrypted.encryptedSpendPub).reverse().toString('hex'),
-    r: Buffer.from(encrypted.R).reverse().toString('hex'),
+  var bodyObj = Object.assign({ method: "scan" }, keys, {
     sinceblock: this.scannedHeight,
     filterspents: filterspents,
-  };
+  });
   var options = {
     url: `${this.apiServer}/wallet`,
     method: "POST",
@@ -552,7 +546,9 @@ Wallet.prototype.scanWalletTransactions = async function (cb) {
         parsed.txes,
         parsed.scannedheight,
         cb
-      ).catch(function (e) {
+      ).then(function () {
+        return wl.reportSpentOutputs();
+      }, function (e) {
         retryScan(wl, cb, (e && e.message) || String(e));
       });
     }
@@ -865,9 +861,83 @@ Wallet.prototype.setUnspentKeyImages = function (unspents) {
 };
 
 Wallet.prototype.setSpentKeyImages = function (spents) {
+  if (!this.spentOnChain) this.spentOnChain = new Set();
   for (const element of spents) {
     delete this.unspentKeyImages[element];
     this.utxoDetails[element].isOutgoing = false;
+    // only spends seen on the chain come here: an input of a transaction in the
+    // scan's answer, or a key image the server's /api/keyimages has
+    this.spentOnChain.add(element);
+  }
+};
+
+// The wallet's keys as the server takes them: the view key and the public spend
+// key, encrypted to the server's key (needs server_encryption_key).
+Wallet.prototype.encryptedKeys = function () {
+  var encrypted = utils.encryptKeys(
+    Buffer.from(this.server_encryption_key, 'hex').reverse(),
+    this.viewPrivKey,
+    this.spendPubKey,
+  );
+  return {
+    encrypted: true,
+    encryptedviewkey: Buffer.from(encrypted.encryptedViewKey).toString('hex'),
+    encryptedspendpub: Buffer.from(encrypted.encryptedSpendPub).reverse().toString('hex'),
+    r: Buffer.from(encrypted.R).reverse().toString('hex'),
+  };
+};
+
+// Tell the server which of the wallet's outputs are spent, with the key image that
+// spent each (method markspentkeys), so that the next login of a big wallet doesn't
+// download every output it ever received again. Only the browser can tell: it takes
+// the spend key. Each output is reported once per session, after a scan completes,
+// 2,000 to a request. Not reported: pending sends (not on the chain yet). A server
+// that doesn't know the method (an older one answers "Invalid method") gets no more
+// reports this session; a failed request is tried again after the next scan.
+var SPENT_REPORT_SIZE = 2000;
+Wallet.prototype.reportSpentOutputs = async function () {
+  if (this.spentReportsOff || this.reportingSpent || !this.server_encryption_key) return;
+  if (!this.spentReported) this.spentReported = new Set();
+  var pairs = [];
+  for (const ki of this.spentOnChain || []) {
+    var detail = this.utxoDetails[ki];
+    if (this.spentReported.has(ki) || !detail || detail.txid == null || !detail.utxo || detail.utxo.n == null) continue;
+    pairs.push([detail.txid + "-" + detail.utxo.n, ki]);
+  }
+  this.reportingSpent = true;
+  try {
+    for (var i = 0; i < pairs.length; i += SPENT_REPORT_SIZE) {
+      var part = pairs.slice(i, i + SPENT_REPORT_SIZE);
+      var body = Object.assign({ method: "markspentkeys" }, this.encryptedKeys(), {
+        spents: part.map((p) => p[0]).join(":"),
+        keyimages: part.map((p) => p[1]).join(":"),
+      });
+      var response = await requestPromise({
+        url: `${this.apiServer}/wallet`,
+        method: "POST",
+        body: JSON.stringify(body),
+        headers: {
+          "Access-Control-Allow-Origin": "*",
+          "Content-Type": "application/json",
+        },
+      });
+      var answer = null;
+      try {
+        answer = JSON.parse(response.body);
+      } catch (e) {
+        // not JSON: try again after the next scan
+      }
+      if (answer === "Invalid method") {
+        this.spentReportsOff = true;
+        return;
+      }
+      if (response.statusCode != 200 || !answer || !answer.success) return;
+      for (const p of part) this.spentReported.add(p[1]);
+    }
+  } catch (e) {
+    console.log("could not report spent outputs: " + ((e && e.message) || e));
+  } finally {
+    this.reportingSpent = false;
   }
 };
 
